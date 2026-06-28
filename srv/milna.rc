@@ -1,0 +1,56 @@
+# PROVIDE: milna
+# REQUIRE: NETWORKING DAEMON
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name="milna"
+rcvar=$name
+
+: ${milna_command:="/usr/pkg/bin/milna"}
+: ${milna_user:="root"}
+: ${milna_logfile:="/var/log/milna.log"}
+
+pidfile="/var/run/${name}.pid"
+
+start_cmd="milna_start"
+stop_cmd="milna_stop"
+status_cmd="milna_status"
+
+milna_start()
+{
+	if [ ! -x "${milna_command}" ]; then
+		warn "relay binary missing/not executable: ${milna_command}"
+		return 1
+	fi
+	if [ -f "${pidfile}" ] && kill -0 "$(cat ${pidfile})" 2>/dev/null; then
+		echo "${name} already running as pid $(cat ${pidfile})."
+		return 0
+	fi
+	echo "Starting ${name}."
+	${milna_command} >> "${milna_logfile}" 2>&1 &
+	echo $! > "${pidfile}"
+}
+
+milna_stop()
+{
+	if [ -f "${pidfile}" ]; then
+		echo "Stopping ${name}."
+		kill "$(cat ${pidfile})" 2>/dev/null
+		rm -f "${pidfile}"
+	else
+		echo "${name} not running? (no pidfile)."
+	fi
+}
+
+milna_status()
+{
+	if [ -f "${pidfile}" ] && kill -0 "$(cat ${pidfile})" 2>/dev/null; then
+		echo "${name} is running as pid $(cat ${pidfile})."
+	else
+		echo "${name} is not running."
+	fi
+}
+
+load_rc_config $name
+run_rc_command "$1"

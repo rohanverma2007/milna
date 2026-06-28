@@ -1,0 +1,166 @@
+#!/bin/sh
+set -e
+INC="-Ilib -Isrc"
+CORE="src/ui.c src/audio.c src/aproc.c src/net.c src/update.c lib/microui.c"
+CFLAGS="-Os -Wall -ffunction-sections -fdata-sections"
+
+if [ "$1" = "win" ]; then
+	WARCH=${WINARCH:-x86_64}
+	case "$WARCH" in
+		x86_64) TRIPLE=x86_64-w64-mingw32 ;;
+		arm64)  TRIPLE=aarch64-w64-mingw32 ;;
+		*) echo "WINARCH: x86_64 | arm64"; exit 1 ;;
+	esac
+
+	if [ -n "$WINCC" ]; then WCC=$WINCC
+	elif command -v $TRIPLE-clang >/dev/null 2>&1; then WCC=$TRIPLE-clang
+	elif command -v $TRIPLE-gcc-posix >/dev/null 2>&1; then WCC=$TRIPLE-gcc-posix
+	elif command -v $TRIPLE-gcc >/dev/null 2>&1; then WCC=$TRIPLE-gcc
+	else
+		echo "no $TRIPLE toolchain found."
+		echo "  macos:  brew install llvm-mingw"
+		echo "  then:   ./win-deps.sh $WARCH   (one-time dep build)"
+		exit 1
+	fi
+	PFX=${WINPFX:-./deps-win-$WARCH}
+	[ -d "$PFX" ] || PFX=/tmp/w64     # sandbox fallback
+	[ -d "$PFX" ] || { echo "deps missing: run ./win-deps.sh $WARCH"; exit 1; }
+
+	ICON_OBJ=""
+	if [ -f assets/milna.png ]; then
+		IM=""
+		if command -v magick >/dev/null 2>&1; then IM="magick"
+		elif command -v convert >/dev/null 2>&1; then IM="convert"; fi
+		ICO=/tmp/milna.ico
+		if [ -n "$IM" ]; then
+			$IM assets/milna.png -define icon:auto-resize=16,32,48,64,128,256 \
+			    "$ICO" 2>/dev/null || ICO=""
+		else
+			echo "icon: ImageMagick not found (brew install imagemagick) —"
+			echo "      building without icon"
+			ICO=""
+		fi
+		if [ -n "$ICO" ] && [ -f "$ICO" ]; then
+			WINDRES=$TRIPLE-windres
+			command -v "$WINDRES" >/dev/null 2>&1 || WINDRES=llvm-windres
+			if command -v "$WINDRES" >/dev/null 2>&1; then
+				printf 'IDI_ICON1 ICON "%s"\n' "$ICO" > /tmp/milna.rc
+				if "$WINDRES" /tmp/milna.rc -O coff -o /tmp/milna_res.o 2>/dev/null; then
+					ICON_OBJ=/tmp/milna_res.o
+					echo "icon: built .ico from assets/milna.png + embedded via $WINDRES"
+				else
+					echo "icon: windres failed (building without icon)"
+				fi
+			else
+				echo "icon: no windres found (building without icon)"
+			fi
+		fi
+	else
+		echo "icon: no assets/milna.png — exe has default icon"
+	fi
+
+	$WCC $CFLAGS $INC -I"$PFX/include" -D_WIN32_WINNT=0x0A00 \
+		src/plat_win.c src/vid_win.c src/cap_win.c src/cam_win.c $CORE \
+		$ICON_OBJ \
+		-o milna.exe \
+		"$PFX/lib/libopus.a" "$PFX/lib/libspeexdsp.a" "$PFX/lib/libsodium.a" \
+		-lws2_32 -lmfplat -lmfreadwrite -lmf -lmfuuid -lwmcodecdspuuid -lstrmiids -lole32 -loleaut32 \
+		-lgdi32 -luser32 -lwinmm -lavrt \
+		-static -mwindows -Wl,--gc-sections
+	$TRIPLE-strip milna.exe 2>/dev/null || true
+	echo "built ./milna.exe ($(du -h milna.exe | cut -f1))"
+	exit 0
+fi
+
+CC=${CC:-cc}
+OUT=milna
+case "$(uname -s)" in
+Darwin)   
+	OPUS=$(brew --prefix opus 2>/dev/null || echo /opt/homebrew/opt/opus)
+	SPX=$(brew --prefix speexdsp 2>/dev/null || echo /opt/homebrew/opt/speexdsp)
+	SODIUM=$(brew --prefix libsodium 2>/dev/null || echo /opt/homebrew/opt/libsodium)
+	$CC $CFLAGS $INC -I"$OPUS/include" -I"$SPX/include" -I"$SODIUM/include" \
+		src/plat_mac.m src/vid_mac.m src/cap_mac.m src/cam_mac.m $CORE -o $OUT \
+		"$OPUS/lib/libopus.a" \
+		"$SPX/lib/libspeexdsp.a" \
+		"$SODIUM/lib/libsodium.a" \
+		-framework Cocoa -framework CoreGraphics \
+		-framework CoreAudio -framework AudioToolbox -framework AudioUnit \
+		-framework VideoToolbox -framework CoreMedia -framework CoreVideo \
+		-framework ScreenCaptureKit -framework AVFoundation \
+		-Wl,-dead_strip
+	strip "$OUT" 2>/dev/null || true
+	echo "built ./$OUT ($(du -h $OUT | cut -f1))"
+
+	APP=milna.app
+	rm -rf "$APP"
+	mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+	cp "$OUT" "$APP/Contents/MacOS/milna"
+
+	ICON_PLIST=""
+	if [ -f assets/milna.png ]; then
+		ICONSET=/tmp/milna.iconset
+		rm -rf "$ICONSET"; mkdir -p "$ICONSET"
+		for s in 16 32 64 128 256 512; do
+			sips -z $s $s assets/milna.png \
+			     --out "$ICONSET/icon_${s}x${s}.png" >/dev/null 2>&1
+			d=$((s*2))
+			sips -z $d $d assets/milna.png \
+			     --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null 2>&1
+		done
+		if iconutil -c icns "$ICONSET" \
+		            -o "$APP/Contents/Resources/milna.icns" 2>/dev/null; then
+			ICON_PLIST="	<key>CFBundleIconFile</key>        <string>milna</string>"
+			echo "icon: built milna.icns from assets/milna.png"
+		fi
+		rm -rf "$ICONSET"
+	else
+		echo "icon: no assets/milna.png — bundle has no custom icon"
+	fi
+
+	cat > "$APP/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+ "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>            <string>milna</string>
+	<key>CFBundleDisplayName</key>     <string>milna</string>
+	<key>CFBundleIdentifier</key>      <string>sh.rsap.milna</string>
+	<key>CFBundleVersion</key>         <string>1.0</string>
+	<key>CFBundleShortVersionString</key> <string>1.0</string>
+	<key>CFBundleExecutable</key>      <string>milna</string>
+	<key>CFBundlePackageType</key>     <string>APPL</string>
+$ICON_PLIST
+	<key>LSMinimumSystemVersion</key>  <string>13.0</string>
+	<key>NSHighResolutionCapable</key> <true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>milna uses your microphone for voice calls.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>milna uses your camera for video calls.</string>
+</dict>
+</plist>
+PLIST
+	codesign --force --deep --sign - "$APP" 2>/dev/null || true
+	echo "bundled ./$APP"
+	rm -f milna-macos-app.zip
+	if command -v zip >/dev/null 2>&1; then
+		zip -qry milna-macos-app.zip "$APP"
+		echo "zipped ./milna-macos-app.zip (upload to /var/www/milna/)"
+	else
+		echo "note: 'zip' not found — install it to produce the update zip"
+	fi
+	exit 0
+	;;
+Linux)    
+	$CC $CFLAGS $INC $(pkg-config --cflags opus speexdsp vpx libsodium) \
+		src/plat_x11.c src/vid.c src/cap_stub.c src/cam_stub.c $CORE -o $OUT \
+		$(pkg-config --libs opus speexdsp vpx libsodium) \
+		-lX11 -lm -lpthread -ldl -Wl,--gc-sections
+	;;
+*)
+	echo "unknown platform"; exit 1
+	;;
+esac
+strip $OUT 2>/dev/null || true
+echo "built ./$OUT ($(du -h $OUT | cut -f1))"
