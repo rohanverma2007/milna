@@ -28,8 +28,8 @@ static void *update_run_blocking_thunk(void *a);
 #define EXE  ""
 #endif
 
-#define VER_URL  "https://mi.rsap.sh/milna/version"
-#define BIN_BASE "https://mi.rsap.sh/milna/milna-"
+#define VER_URL  "https://mi.rsap.sh/version"
+#define BIN_BASE "https://mi.rsap.sh/milna-"
 
 static char g_self[1024];        /* path to the running executable */
 static char g_new[1024];         /* path to the downloaded update */
@@ -84,7 +84,6 @@ static void self_path(char *out, size_t cap) {
 #ifdef _WIN32
 #include <process.h>
 static int run_argv(char *const argv[]) {
-	/* _spawnvp on windows: no fork, no cocoa, safe. */
 	intptr_t r = _spawnvp(_P_WAIT, argv[0], (const char *const *)argv);
 	return r == 0 ? 0 : -1;
 }
@@ -115,7 +114,16 @@ static int fetch_version(char *buf, size_t cap) {
 	return buf[0] ? 0 : -1;
 }
 
+static int valid_ver(const char *s) {
+	int digits = 0;
+	for (const char *p = s; *p; p++) {
+		if (*p >= '0' && *p <= '9') digits++;
+		else if (*p != '.') return 0;   /* only digits and dots allowed */
+	}
+	return digits > 0 && strlen(s) < 24;
+}
 static int newer(const char *remote, const char *local) {
+	if (!valid_ver(remote)) return 0;   /* junk remote: never "newer" */
 	int ra, rb = 0, la, lb = 0;
 	ra = atoi(remote);
 	const char *rd = strchr(remote, '.'); if (rd) rb = atoi(rd + 1);
@@ -145,8 +153,6 @@ void update_run_blocking(void) {
 	char bp[1024];
 	int in_bundle = bundle_path(bp, sizeof(bp));
 	if (in_bundle) {
-		/* bundle update: fetch the whole zipped .app, not the bare binary.
-		 * we stage it as g_new + ".zip" beside the app. */
 		snprintf(url, sizeof(url), "%smacos-app.zip", BIN_BASE);
 		char zip[1100]; snprintf(zip, sizeof(zip), "%s.zip", g_new);
 		char *dz[] = { (char*)"curl", (char*)"-fsSL", (char*)"--max-time",
@@ -157,7 +163,6 @@ void update_run_blocking(void) {
 			        "milna-macos-app.zip on the vps?\n");
 			remove(zip); return;
 		}
-		/* strip quarantine on the zip so the unpacked app isn't tainted */
 		char *xz[] = { (char*)"xattr", (char*)"-d",
 		               (char*)"com.apple.quarantine", zip, NULL };
 		run_argv(xz);
@@ -207,34 +212,31 @@ void update_init(const char *local_version) {
 			fclose(z);
 			fprintf(stderr, "[milna] update: staged bundle zip found, "
 			        "launching swap helper for %s\n", bp);
-			/* write a helper script to /tmp */
-			char hp[] = "/tmp/milna_update.sh";
-			FILE *h = fopen(hp, "w");
+			char hp[] = "/tmp/milna_update.XXXXXX";
+			int hfd = mkstemp(hp);
+			FILE *h = (hfd >= 0) ? fdopen(hfd, "w") : NULL;
 			if (h) {
-				/* $1 = our pid, then it waits for us to die, unzips the new
-				 * app to a temp dir, swaps it into place, reopens. */
+				fchmod(hfd, 0700);
 				fprintf(h,
 				    "#!/bin/sh\n"
-				    "pid=\"$1\"; app=\"%s\"; zip=\"%s\"\n"
+				    "pid=\"$1\"; app=\"$2\"; zip=\"$3\"\n"
 				    "for i in $(seq 1 50); do kill -0 \"$pid\" 2>/dev/null || break; sleep 0.1; done\n"
-				    "tmp=$(mktemp -d /tmp/milna.XXXXXX)\n"
-				    "if ! /usr/bin/unzip -oq \"$zip\" -d \"$tmp\"; then exit 1; fi\n"
+				    "tmp=$(mktemp -d /tmp/milna.XXXXXX) || exit 1\n"
+				    "if ! /usr/bin/unzip -oq \"$zip\" -d \"$tmp\"; then rm -rf \"$tmp\"; exit 1; fi\n"
 				    "newapp=$(find \"$tmp\" -maxdepth 2 -name '*.app' -type d | head -1)\n"
-				    "[ -n \"$newapp\" ] || exit 1\n"
+				    "[ -n \"$newapp\" ] || { rm -rf \"$tmp\"; exit 1; }\n"
 				    "/usr/bin/xattr -cr \"$newapp\" 2>/dev/null\n"
 				    "rm -rf \"$app.old\"\n"
 				    "mv \"$app\" \"$app.old\" 2>/dev/null\n"
-				    "if ! mv \"$newapp\" \"$app\"; then mv \"$app.old\" \"$app\"; exit 1; fi\n"
+				    "if ! mv \"$newapp\" \"$app\"; then mv \"$app.old\" \"$app\"; rm -rf \"$tmp\"; exit 1; fi\n"
 				    "/usr/bin/codesign --force --deep --sign - \"$app\" 2>/dev/null\n"
 				    "rm -rf \"$app.old\" \"$tmp\" \"$zip\"\n"
-				    "/usr/bin/open \"$app\"\n",
-				    bp, zip);
+				    "/usr/bin/open \"$app\"\n");
 				fclose(h);
-				chmod(hp, 0755);
 				/* spawn detached and exit so the helper can replace us */
 				char pidbuf[16];
 				snprintf(pidbuf, sizeof(pidbuf), "%d", (int)getpid());
-				char *hv[] = { (char*)"/bin/sh", hp, pidbuf, NULL };
+				char *hv[] = { (char*)"/bin/sh", hp, pidbuf, bp, zip, NULL };
 				pid_t child = fork();
 				if (child == 0) {
 					setsid();
@@ -271,17 +273,15 @@ void update_init(const char *local_version) {
 		} else {
 			fprintf(stderr, "[milna] update: promoted, relaunching\n");
 #ifdef __APPLE__
-
 			{
 				char bundle[1024];
 				snprintf(bundle, sizeof(bundle), "%s", g_self);
 				char *p = strstr(bundle, ".app/Contents/MacOS/");
 				if (p) {
 					p[4] = 0;   /* terminate right after ".app" */
-					char cmd[1200];
-					snprintf(cmd, sizeof(cmd),
-					    "codesign --force --sign - '%s' 2>/dev/null", bundle);
-					int rc = system(cmd);
+					char *cs[] = { (char*)"codesign", (char*)"--force",
+					               (char*)"--sign", (char*)"-", bundle, NULL };
+					int rc = run_argv(cs);
 					fprintf(stderr, "[milna] update: re-signed bundle "
 					        "(%s, rc=%d)\n", bundle, rc);
 				}
@@ -299,7 +299,6 @@ void update_init(const char *local_version) {
 }
 
 #ifdef __APPLE__
-
 void update_dispatch_bg(void);
 #endif
 
@@ -319,6 +318,7 @@ void update_check_async(void) {
 }
 
 #ifndef __APPLE__
+/* pthread needs a void*(void*) signature */
 static void *update_run_blocking_thunk(void *a) {
 	(void)a; update_run_blocking(); return NULL;
 }

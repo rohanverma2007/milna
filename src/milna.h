@@ -1,7 +1,7 @@
 #ifndef MILNA_H
 #define MILNA_H
 
-#define MILNA_VERSION "1.7" 
+#define MILNA_VERSION "1.8" 
 #include <stdint.h>
 
 typedef struct {

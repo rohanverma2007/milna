@@ -9,6 +9,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"time"
 )
 
 const port = ":9292"
@@ -37,10 +38,10 @@ type member struct {
 	pub   string
 	room  string
 	conn  net.Conn
-	wmu   sync.Mutex
+	wmu   sync.Mutex // serializes writes to conn
 	token [16]byte
-	udp   *net.UDPAddr
-	want  int
+	udp   *net.UDPAddr // bound media address (nil until hello)
+	want  int          // simulcast: which video layer this member receives
 }
 
 func (m *member) send(v msg) {
@@ -70,11 +71,18 @@ func (h *hub) join(m *member, room, name, pub string) {
 		h.rooms[room] = map[string]*member{}
 	}
 
+	const maxRoom = 16
+	if len(h.rooms[room]) >= maxRoom {
+		m.send(msg{Type: "full"})
+		m.room = ""
+		return
+	}
+	// pick the lowest free slot (u8, room-scoped)
 	used := map[int]bool{}
 	for _, o := range h.rooms[room] {
 		used[o.slot] = true
 	}
-	for s := 0; s < 256; s++ {
+	for s := 0; s < maxRoom; s++ {
 		if !used[s] {
 			m.slot = s
 			break
@@ -149,7 +157,7 @@ func (h *hub) udpLoop() {
 			}
 			h.mu.Unlock()
 			h.udp.WriteToUDP(buf[:n], addr) // confirm
-		case 2, 3, 4:
+		case 2, 3, 4: 
 			layer := -1
 			if buf[1] == 3 {
 				layer = int(buf[3]>>1) & 3
@@ -187,7 +195,9 @@ func (h *hub) serve(conn net.Conn) {
 
 	sc := bufio.NewScanner(conn)
 	sc.Buffer(make([]byte, 64*1024), 64*1024)
+	conn.SetReadDeadline(time.Now().Add(120 * time.Second))
 	for sc.Scan() {
+		conn.SetReadDeadline(time.Now().Add(120 * time.Second))
 		var v msg
 		if json.Unmarshal(sc.Bytes(), &v) != nil {
 			continue

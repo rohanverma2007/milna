@@ -15,6 +15,7 @@ static void net_os_init(void) {
 #else
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <netdb.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -81,6 +82,7 @@ static void json_escape(const char *in, char *out, size_t cap) {
 	out[o] = 0;
 }
 
+/* ---- peer table (slot-indexed; roster + crypto keys) ---- */
 static struct peer {
 	int used;
 	char id[32], name[32];
@@ -119,6 +121,7 @@ static struct {
 static net_video_fn v_handler;
 static void *v_user;
 
+/* ---- helpers ---- */
 static void tcp_line(const char *line) {       /* send one control line */
 	pthread_mutex_lock(&N.mu);
 	if (N.tcp >= 0) {
@@ -160,6 +163,8 @@ static void net_sink(const uint8_t *opus, int len, void *user) {
 	udp_send_media(2, 0, opus, len);
 }
 
+/* screenshare/system audio sink: wire type 4 (music stream, separate from
+ * voice type 2). uses its own sequence so it doesn't disturb voice FEC. */
 static void net_share_sink(const uint8_t *opus, int len, void *user) {
 	(void)user;
 	udp_send_media(4, 0, opus, len);
@@ -169,7 +174,6 @@ int net_send_video(const uint8_t *frame, int len, int is_key, int is_screen,
                    int layer) {
 	if (!N.udp_ok) return -1;
 	if (layer < 0 || layer > 3) layer = 0;
-	/* separate frame sequences per (source,layer): chunks never interleave */
 	static uint16_t fseq_[2][4];
 	uint16_t fseq = ++fseq_[!!is_screen][layer];
 	int cnt = (len + (VCHUNK - 8) - 1) / (VCHUNK - 8);
@@ -269,7 +273,8 @@ static void peer_add(const char *json) {
 	pthread_mutex_unlock(&N.mu);
 
 	send_my_key(id, pk);
-
+	/* tell the newcomer my current mute/deafen state so their roster shows
+	 * the right badge immediately (state msgs are otherwise only on change) */
 	if (my_muted || my_deaf) net_announce_state(my_muted, my_deaf);
 	LOG("%s in slot %d", p->name, slot);
 }
@@ -392,10 +397,18 @@ static void on_media(const uint8_t *pkt, int n) {
 		int src  = (pt[7] >> 4) & 1;       /* 0=camera 1=screen */
 		int dlen = ptlen - 8;
 		int idx  = pt[2] | pt[3] << 8;
+		/* reassembly buffers (p->va[].buf) are freed by peer_del on the TCP
+		 * thread. hold N.mu across the buffer ops and RE-CHECK p->used after
+		 * locking, so a peer leaving mid-frame can't free the buffer out
+		 * from under this memcpy (was a use-after-free / data race). the
+		 * critical section is just a memcpy, so it stays cheap. */
+		uint8_t *done_buf = NULL; int done_len = 0, done_key = 0;
+		pthread_mutex_lock(&N.mu);
+		if (!p->used) { pthread_mutex_unlock(&N.mu); return; }
 		struct vasm *a = &p->va[src];
 		if (!a->buf) {
 			a->buf = malloc(VFRAME_MAX);
-			if (!a->buf) return;
+			if (!a->buf) { pthread_mutex_unlock(&N.mu); return; }
 			a->seq = -1;
 		}
 		if (fseq != a->seq) {
@@ -407,18 +420,32 @@ static void on_media(const uint8_t *pkt, int n) {
 			a->key = key;
 		}
 		long off = (long)idx * (VCHUNK - 8);
-		if (off + dlen > VFRAME_MAX) { a->seq = -1; return; }
+		if (off + dlen > VFRAME_MAX) { a->seq = -1; pthread_mutex_unlock(&N.mu); return; }
 		memcpy(a->buf + off, pt + 8, dlen);
 		a->got++;
 		if (off + dlen > a->len) a->len = (int)(off + dlen);
 		if (a->got == a->cnt && v_handler) {
 			static int first = 1;
 			if (first) { LOG("first video frame RECEIVED (slot %d, %d bytes)", slot, a->len); first = 0; }
-			v_handler(slot, a->buf, a->len, a->key, src, v_user);
+			/* copy the completed frame into a private buffer UNDER the lock,
+			 * so peer_del freeing a->buf can't race the decode. decode the
+			 * copy after unlocking (the decoder can be slow and must not
+			 * hold the peer lock). */
+			done_buf = malloc((size_t)a->len);
+			if (done_buf) {
+				memcpy(done_buf, a->buf, (size_t)a->len);
+				done_len = a->len; done_key = a->key;
+			}
+		}
+		pthread_mutex_unlock(&N.mu);
+		if (done_buf) {
+			v_handler(slot, done_buf, done_len, done_key, src, v_user);
+			free(done_buf);
 		}
 	}
 }
 
+/* ---- threads ---- */
 static void *tcp_main(void *arg) {
 	(void)arg;
 	char buf[8192]; int fill = 0;
@@ -517,7 +544,6 @@ int net_join(const char *server, const char *room, const char *name) {
 	if (sodium_init() < 0) return -1;
 	pthread_mutex_init(&N.mu, NULL);
 
-	/* parse host[:port]; default port 9292; tolerate old ws:// urls */
 	char host[128]; int port = 9292;
 	const char *s = server;
 	if (!strncmp(s, "ws://", 5)) s += 5;
@@ -539,12 +565,24 @@ int net_join(const char *server, const char *room, const char *name) {
 		LOG("control connect failed"); sock_close(N.tcp); N.tcp = -1;
 		freeaddrinfo(res); return -3;
 	}
+	{ int one = 1;
+	  setsockopt(N.tcp, IPPROTO_TCP, TCP_NODELAY,
+	             (const char *)&one, sizeof(one)); }
 	memcpy(&N.raddr, res->ai_addr, sizeof(N.raddr));
 	N.raddr.sin_port = htons((uint16_t)port);
 	freeaddrinfo(res);
 
 	N.udp = socket(AF_INET, SOCK_DGRAM, 0);
+	if (N.udp >= 0) {
+		int tos = 0xB8;
+		setsockopt(N.udp, IPPROTO_IP, IP_TOS,
+		           (const char *)&tos, sizeof(tos));
+		int rcv = 1 << 20;   /* 1 MiB */
+		setsockopt(N.udp, SOL_SOCKET, SO_RCVBUF,
+		           (const char *)&rcv, sizeof(rcv));
+	}
 
+	/* identity + sender key for this session */
 	crypto_box_keypair(N.pk, N.sk);
 	randombytes_buf(N.skey, sizeof(N.skey));
 	randombytes_buf(N.snbase, sizeof(N.snbase));
