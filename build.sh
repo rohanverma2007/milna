@@ -5,6 +5,15 @@ CORE="src/audio.c src/aproc.c src/net.c src/update.c"
 CFLAGS="-Os -Wall"
 GC="-ffunction-sections -fdata-sections"
 
+if [ "$1" = "clean" ]; then
+	rm -rf milna milna.exe milna.new milna.old milna.new.zip milna.app \
+		milna-macos-app.zip milna-macos.sig milna-macos-app.zip.sig \
+		milna-windows.exe.sig /tmp/milna_ui.o /tmp/milna_ui_win.o \
+		/tmp/milna_res.o /tmp/milna.rc /tmp/milna.ico /tmp/milna.iconset
+	echo "cleaned"
+	exit 0
+fi
+
 SIGNDIR="${SIGNDIR:-$HOME/.signify}"
 SIGNKEYNAME="${SIGNKEYNAME:-rverma-2026}"
 SIGNKEY="${SIGNKEY:-$SIGNDIR/$SIGNKEYNAME.sec}"
