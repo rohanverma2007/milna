@@ -31,8 +31,8 @@ static struct {
 
 @implementation MilnaCamSink
 - (void)captureOutput:(AVCaptureOutput *)output
-    didOutputSampleBuffer:(CMSampleBufferRef)sb
-           fromConnection:(AVCaptureConnection *)conn {
+	didOutputSampleBuffer:(CMSampleBufferRef)sb
+	fromConnection:(AVCaptureConnection *)conn {
 	(void)output; (void)conn;
 	if (!C.active) return;
 	CVImageBufferRef pb = CMSampleBufferGetImageBuffer(sb);
@@ -43,8 +43,8 @@ static struct {
 	if (w < 16 || h < 16) return;
 
 	if (!C.enc_up) {
-		C.hi = vid_enc_new(w, h, CAM_FPS, milna_vbitrate(CAM_KBPS));
-		C.lo = vid_enc_new(w / 2, h / 2, CAM_FPS, milna_vbitrate(CAM_KBPS_LO));
+		C.hi = vid_enc_new(w, h, CAM_FPS, CAM_KBPS);
+		C.lo = vid_enc_new(w / 2, h / 2, CAM_FPS, CAM_KBPS_LO);
 		C.frame = malloc((size_t)w * h * 4);
 		C.frame_lo = malloc((size_t)(w / 2) * (h / 2) * 4);
 		C.enc = malloc(1024 * 1024);
@@ -56,52 +56,41 @@ static struct {
 		C.w = w; C.h = h; C.enc_up = 1; C.first = 1;
 		CLOG("camera up: %dx%d@%d", w, h, CAM_FPS);
 	}
-	if (w != C.w || h != C.h) return;   /* mode changed mid-flight: skip */
+	if (w != C.w || h != C.h) return;
 
 	CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
 	const uint8_t *src = CVPixelBufferGetBaseAddress(pb);
 	size_t stride = CVPixelBufferGetBytesPerRow(pb);
 	for (int y = 0; y < C.h; y++)
 		memcpy(C.frame + (size_t)y * C.w * 4, src + y * stride,
-		       (size_t)C.w * 4);
+			(size_t)C.w * 4);
 	CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
 
-	ui_local_video(C.frame, C.w, C.h, 0);   /* own tile shows own camera */
+	ui_local_video(C.frame, C.w, C.h, 0);
 
 	int key = 0;
 	int force = C.first || net_keyframe_wanted();
 	C.first = 0;
 	int n = vid_enc_frame(C.hi, C.frame, force, C.enc, 1024 * 1024, &key);
-	if (n > 0) net_send_video(C.enc, n, key, 0, 1);   /* camera, high */
+	if (n > 0) net_send_video(C.enc, n, key, 0, 1);
 
-	int lw = C.w / 2, lh = C.h / 2;
-	for (int y = 0; y < lh; y++) {
-		const uint8_t *r0 = C.frame + (size_t)(y * 2) * C.w * 4;
-		const uint8_t *r1 = r0 + (size_t)C.w * 4;
-		uint8_t *d = C.frame_lo + (size_t)y * lw * 4;
-		for (int x = 0; x < lw; x++) {
-			const uint8_t *a = r0 + x * 8, *b = a + 4;
-			const uint8_t *c2 = r1 + x * 8, *e = c2 + 4;
-			for (int k = 0; k < 4; k++)
-				d[x * 4 + k] = (uint8_t)((a[k] + b[k] + c2[k] + e[k]) >> 2);
-		}
-	}
+	bgra_half(C.frame, C.w, C.h, C.frame_lo);
 	n = vid_enc_frame(C.lo, C.frame_lo, force, C.enc, 1024 * 1024, &key);
-	if (n > 0) net_send_video(C.enc, n, key, 0, 0);   /* camera, low */
+	if (n > 0) net_send_video(C.enc, n, key, 0, 0);
 }
 @end
 
 static void cam_session_start(void) {
 	AVCaptureDevice *dev =
-	    [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+		[AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
 	if (!dev) { CLOG("no camera found"); C.active = 0; return; }
 
 	NSError *err = nil;
 	AVCaptureDeviceInput *in =
-	    [AVCaptureDeviceInput deviceInputWithDevice:dev error:&err];
+		[AVCaptureDeviceInput deviceInputWithDevice:dev error:&err];
 	if (!in) {
 		CLOG("camera input: %s",
-		     err ? err.localizedDescription.UTF8String : "failed");
+			err ? err.localizedDescription.UTF8String : "failed");
 		C.active = 0;
 		return;
 	}
@@ -120,7 +109,7 @@ static void cam_session_start(void) {
 	[s addOutput:out];
 	[out release];
 
-	if ([dev lockForConfiguration:NULL]) {   /* cap to CAM_FPS if allowed */
+	if ([dev lockForConfiguration:NULL]) {
 		@try {
 			dev.activeVideoMinFrameDuration = CMTimeMake(1, CAM_FPS);
 			dev.activeVideoMaxFrameDuration = CMTimeMake(1, CAM_FPS);
@@ -138,7 +127,7 @@ int cam_start(void) {
 	if (!C.sink) C.sink = [MilnaCamSink new];
 	C.active = 1;
 	[AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo
-	                         completionHandler:^(BOOL ok) {
+		completionHandler:^(BOOL ok) {
 		if (!ok) {
 			CLOG("camera permission denied");
 			C.active = 0;
@@ -157,7 +146,7 @@ void cam_stop(void) {
 		[s stopRunning];
 		[s release];
 	}
-	if (C.q) dispatch_sync(C.q, ^{});   /* drain in-flight frame handlers */
+	if (C.q) dispatch_sync(C.q, ^{});
 	if (C.enc_up) {
 		vid_enc_del(C.hi); C.hi = NULL;
 		vid_enc_del(C.lo); C.lo = NULL;

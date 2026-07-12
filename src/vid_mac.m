@@ -13,7 +13,7 @@ struct vid_enc {
 	VTCompressionSessionRef sess;
 	int w, h, fps;
 	int64_t pts;
-	/* per-call output staging, filled by the compression callback */
+
 	uint8_t *out; int out_cap; int out_len; int out_key;
 };
 
@@ -27,7 +27,7 @@ static void put_nalu(struct vid_enc *e, const uint8_t *p, size_t n) {
 }
 
 static void enc_cb(void *refcon, void *src, OSStatus status,
-                   VTEncodeInfoFlags flags, CMSampleBufferRef sb) {
+	VTEncodeInfoFlags flags, CMSampleBufferRef sb) {
 	(void)src; (void)flags;
 	struct vid_enc *e = refcon;
 	if (status != noErr || !sb || !CMSampleBufferDataIsReady(sb)) return;
@@ -40,14 +40,14 @@ static void enc_cb(void *refcon, void *src, OSStatus status,
 	} else key = 1;
 	e->out_key = key;
 
-	if (key) {   /* SPS+PPS in-band on keyframes */
+	if (key) {
 		CMFormatDescriptionRef fd = CMSampleBufferGetFormatDescription(sb);
 		const uint8_t *ps; size_t pn; size_t cnt = 0;
 		CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fd, 0, NULL, NULL,
-		                                                   &cnt, NULL);
+			&cnt, NULL);
 		for (size_t i = 0; i < cnt; i++)
 			if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-			        fd, i, &ps, &pn, NULL, NULL) == noErr)
+				fd, i, &ps, &pn, NULL, NULL) == noErr)
 				put_nalu(e, ps, pn);
 	}
 
@@ -56,9 +56,9 @@ static void enc_cb(void *refcon, void *src, OSStatus status,
 	if (CMBlockBufferGetDataPointer(bb, 0, NULL, &total, &data) != noErr)
 		return;
 	size_t off = 0;
-	while (off + 4 <= total) {     /* AVCC -> annex-b */
+	while (off + 4 <= total) {
 		uint32_t n = ((uint8_t)data[off] << 24) | ((uint8_t)data[off+1] << 16)
-		           | ((uint8_t)data[off+2] << 8) | (uint8_t)data[off+3];
+			| ((uint8_t)data[off+2] << 8) | (uint8_t)data[off+3];
 		off += 4;
 		if (off + n > total) break;
 		put_nalu(e, (const uint8_t *)data + off, n);
@@ -72,14 +72,14 @@ vid_enc *vid_enc_new(int w, int h, int fps, int kbps) {
 	if (!e) return NULL;
 
 	CFMutableDictionaryRef src = CFDictionaryCreateMutable(NULL, 2,
-	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		&kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 	int fmt = kCVPixelFormatType_32BGRA;
 	CFNumberRef nfmt = CFNumberCreate(NULL, kCFNumberIntType, &fmt);
 	CFDictionarySetValue(src, kCVPixelBufferPixelFormatTypeKey, nfmt);
 	CFRelease(nfmt);
 
 	OSStatus st = VTCompressionSessionCreate(NULL, w, h,
-	    kCMVideoCodecType_H264, NULL, src, NULL, enc_cb, e, &e->sess);
+		kCMVideoCodecType_H264, NULL, src, NULL, enc_cb, e, &e->sess);
 	CFRelease(src);
 	if (st != noErr) {
 		VLOG("VTCompressionSessionCreate: %d", (int)st);
@@ -90,7 +90,7 @@ vid_enc *vid_enc_new(int w, int h, int fps, int kbps) {
 	SETP(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
 	SETP(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
 	SETP(kVTCompressionPropertyKey_ProfileLevel,
-	     kVTProfileLevel_H264_High_AutoLevel);
+		kVTProfileLevel_H264_High_AutoLevel);
 	int br = kbps * 1000;
 	CFNumberRef nbr = CFNumberCreate(NULL, kCFNumberIntType, &br);
 	SETP(kVTCompressionPropertyKey_AverageBitRate, nbr); CFRelease(nbr);
@@ -115,7 +115,7 @@ vid_enc *vid_enc_new(int w, int h, int fps, int kbps) {
 }
 
 int vid_enc_frame(vid_enc *e, const uint8_t *bgra, int force_key,
-                  uint8_t *out, int cap, int *is_key) {
+	uint8_t *out, int cap, int *is_key) {
 	if (!e) return -1;
 
 	CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(e->sess);
@@ -136,10 +136,10 @@ int vid_enc_frame(vid_enc *e, const uint8_t *bgra, int force_key,
 		const void *k[1] = { kVTEncodeFrameOptionKey_ForceKeyFrame };
 		const void *v[1] = { kCFBooleanTrue };
 		props = CFDictionaryCreate(NULL, k, v, 1,
-		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+			&kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 	}
 	OSStatus st = VTCompressionSessionEncodeFrame(e->sess, pb,
-	    CMTimeMake(e->pts++, e->fps), kCMTimeInvalid, props, NULL, NULL);
+		CMTimeMake(e->pts++, e->fps), kCMTimeInvalid, props, NULL, NULL);
 	if (props) CFRelease(props);
 	CVPixelBufferRelease(pb);
 	if (st != noErr) return -3;
@@ -165,8 +165,8 @@ struct vid_dec {
 };
 
 static void dec_cb(void *refcon, void *src, OSStatus status,
-                   VTDecodeInfoFlags flags, CVImageBufferRef img,
-                   CMTime pts, CMTime dur) {
+	VTDecodeInfoFlags flags, CVImageBufferRef img,
+	CMTime pts, CMTime dur) {
 	(void)src; (void)flags; (void)pts; (void)dur;
 	struct vid_dec *d = refcon;
 	if (status != noErr || !img) return;
@@ -192,11 +192,11 @@ static int dec_make_session(struct vid_dec *d) {
 	const uint8_t *ps[2] = { d->sps, d->pps };
 	size_t pn[2] = { d->sps_n, d->pps_n };
 	if (CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, 2, ps, pn,
-	        4, &d->fd) != noErr)
+		4, &d->fd) != noErr)
 		return -1;
 
 	CFMutableDictionaryRef attrs = CFDictionaryCreateMutable(NULL, 2,
-	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		&kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 	int fmt = kCVPixelFormatType_32BGRA;
 	CFNumberRef nfmt = CFNumberCreate(NULL, kCFNumberIntType, &fmt);
 	CFDictionarySetValue(attrs, kCVPixelBufferPixelFormatTypeKey, nfmt);
@@ -204,7 +204,7 @@ static int dec_make_session(struct vid_dec *d) {
 
 	VTDecompressionOutputCallbackRecord cb = { dec_cb, d };
 	OSStatus st = VTDecompressionSessionCreate(NULL, d->fd, NULL, attrs,
-	                                           &cb, &d->sess);
+		&cb, &d->sess);
 	CFRelease(attrs);
 	if (st != noErr) { VLOG("VTDecompressionSessionCreate: %d", (int)st); return -2; }
 	return 0;
@@ -215,10 +215,9 @@ vid_dec *vid_dec_new(void) {
 }
 
 int vid_dec_frame(vid_dec *d, const uint8_t *data, int len,
-                  uint8_t *out, int out_cap, int *w, int *h) {
+	uint8_t *out, int out_cap, int *w, int *h) {
 	if (!d) return -1;
 
-	/* split annex-b; harvest sps/pps; collect vcl nalus */
 	const uint8_t *vcl[64]; size_t vcln[64]; int nvcl = 0;
 	int i = 0, need_new_session = 0;
 	while (i + 4 <= len) {
@@ -236,7 +235,7 @@ int vid_dec_frame(vid_dec *d, const uint8_t *data, int len,
 		int e = len;
 		for (int j = s; j + 3 <= len; j++) {
 			if (data[j] == 0 && data[j+1] == 0 &&
-			    (data[j+2] == 1 || (j + 4 <= len && data[j+2] == 0 && data[j+3] == 1))) {
+				(data[j+2] == 1 || (j + 4 <= len && data[j+2] == 0 && data[j+3] == 1))) {
 				e = j; break;
 			}
 		}
@@ -275,13 +274,13 @@ int vid_dec_frame(vid_dec *d, const uint8_t *data, int len,
 
 	CMBlockBufferRef bb = NULL;
 	if (CMBlockBufferCreateWithMemoryBlock(NULL, avcc, total, kCFAllocatorMalloc,
-	        NULL, 0, total, 0, &bb) != noErr) {
+		NULL, 0, total, 0, &bb) != noErr) {
 		free(avcc); return -3;
 	}
 	CMSampleBufferRef sb = NULL;
 	size_t ssz = total;
 	if (CMSampleBufferCreate(NULL, bb, true, NULL, NULL, d->fd, 1, 0, NULL, 1,
-	        &ssz, &sb) != noErr) {
+		&ssz, &sb) != noErr) {
 		CFRelease(bb); return -3;
 	}
 

@@ -9,16 +9,16 @@
 #include <codecapi.h>
 
 DEFINE_GUID(MILNA_AVLowLatencyMode,
-    0x9c27891a, 0xed7a, 0x40e1, 0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee);
+	0x9c27891a, 0xed7a, 0x40e1, 0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee);
 DEFINE_GUID(MILNA_AVEncVideoForceKeyFrame,
-    0x2c0cf8be, 0x05ae, 0x4641, 0xa4, 0xf8, 0x3b, 0x53, 0xd8, 0xda, 0x59, 0xf5);
+	0x2c0cf8be, 0x05ae, 0x4641, 0xa4, 0xf8, 0x3b, 0x53, 0xd8, 0xda, 0x59, 0xf5);
 
 static HRESULT attr_set_2x32(IMFAttributes *a, const GUID *k,
-                             UINT32 hi, UINT32 lo) {
+	UINT32 hi, UINT32 lo) {
 	return IMFAttributes_SetUINT64(a, k, ((UINT64)hi << 32) | lo);
 }
 static void attr_get_2x32(IMFAttributes *a, const GUID *k,
-                          UINT32 *hi, UINT32 *lo) {
+	UINT32 *hi, UINT32 *lo) {
 	UINT64 v = 0;
 	IMFAttributes_GetUINT64(a, k, &v);
 	*hi = (UINT32)(v >> 32); *lo = (UINT32)v;
@@ -59,9 +59,9 @@ static void bgra_to_nv12(const uint8_t *src, int w, int h, uint8_t *dst) {
 	}
 }
 
-static void nv12_to_bgra(const uint8_t *Y, int ystride,
-                         const uint8_t *UV, int uvstride,
-                         int w, int h, uint8_t *dst) {
+void vid_nv12_to_bgra(const uint8_t *Y, int ystride,
+		const uint8_t *UV, int uvstride,
+		int w, int h, uint8_t *dst) {
 	for (int y = 0; y < h; y++) {
 		const uint8_t *yr = Y + (size_t)y * ystride;
 		const uint8_t *uv = UV + (size_t)(y / 2) * uvstride;
@@ -81,7 +81,7 @@ static void nv12_to_bgra(const uint8_t *Y, int ystride,
 }
 
 static IMFSample *mk_sample(const uint8_t *data, DWORD len,
-                            LONGLONG t100ns, LONGLONG dur100ns) {
+	LONGLONG t100ns, LONGLONG dur100ns) {
 	IMFMediaBuffer *buf = NULL; IMFSample *s = NULL;
 	if (FAILED(MFCreateMemoryBuffer(len, &buf))) return NULL;
 	BYTE *p; DWORD max;
@@ -98,12 +98,28 @@ static IMFSample *mk_sample(const uint8_t *data, DWORD len,
 	return s;
 }
 
+static int ensure_out(IMFSample **s, IMFMediaBuffer **b, DWORD *cap, DWORD need) {
+	if (*cap >= need) return 0;
+	if (*b) IMFMediaBuffer_Release(*b);
+	if (*s) IMFSample_Release(*s);
+	*b = NULL; *s = NULL;
+	if (FAILED(MFCreateSample(s))) { *s = NULL; return -1; }
+	if (FAILED(MFCreateMemoryBuffer(need, b))) {
+		IMFSample_Release(*s);
+		*s = NULL; *b = NULL;
+		return -1;
+	}
+	IMFSample_AddBuffer(*s, *b);
+	*cap = need;
+	return 0;
+}
+
 struct vid_enc {
 	IMFTransform *mft;
 	ICodecAPI *capi;
 	int hw;
 	IMFMediaEventGenerator *evgen;
-	IMFSample *osample;        /* reused output sample (no per-frame alloc) */
+	IMFSample *osample;
 	IMFMediaBuffer *obuffer;
 	DWORD obuf_cap;
 	int w, h, fps;
@@ -122,33 +138,32 @@ vid_enc *vid_enc_new(int w, int h, int fps, int kbps) {
 		MFT_REGISTER_TYPE_INFO oti = { MFMediaType_Video, MFVideoFormat_H264 };
 		IMFActivate **acts = NULL; UINT32 nact = 0;
 		UINT32 flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT |
-		               MFT_ENUM_FLAG_SORTANDFILTER;
+			MFT_ENUM_FLAG_SORTANDFILTER;
 		if (SUCCEEDED(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags,
-		        NULL, &oti, &acts, &nact)) && nact) {
+			NULL, &oti, &acts, &nact)) && nact) {
 			for (UINT32 i = 0; i < nact && !e->mft; i++) {
 				if (SUCCEEDED(IMFActivate_ActivateObject(acts[i],
-				        &IID_IMFTransform, (void **)&e->mft))) {
+					&IID_IMFTransform, (void **)&e->mft))) {
 					WCHAR nm[128] = {0}; UINT32 nl = 0;
 					IMFActivate_GetString(acts[i],
-					    &MFT_FRIENDLY_NAME_Attribute, nm, 128, &nl);
+						&MFT_FRIENDLY_NAME_Attribute, nm, 128, &nl);
 					VLOG("hw h264 encoder: %ls", nm);
 					e->hw = 1;
 				}
 				IMFActivate_Release(acts[i]);
 			}
-			for (UINT32 i = 0; i < nact; i++) ; /* released above on use */
 			CoTaskMemFree(acts);
 		}
 	}
-	if (!e->mft) {   /* software fallback (every windows, incl. VMs) */
+	if (!e->mft) {
 		if (FAILED(CoCreateInstance(&CLSID_CMSH264EncoderMFT, NULL,
-		        CLSCTX_INPROC_SERVER, &IID_IMFTransform, (void **)&e->mft))) {
+			CLSCTX_INPROC_SERVER, &IID_IMFTransform, (void **)&e->mft))) {
 			VLOG("h264 encoder mft unavailable");
 			free(e); return NULL;
 		}
 		VLOG("sw h264 encoder (no hardware mft found)");
 	}
-	/* an async hardware MFT must be unlocked before use */
+
 	if (e->hw) {
 		IMFAttributes *a = NULL;
 		if (SUCCEEDED(IMFTransform_GetAttributes(e->mft, &a))) {
@@ -170,13 +185,13 @@ vid_enc *vid_enc_new(int w, int h, int fps, int kbps) {
 	IMFMediaType_SetGUID(ot, &MF_MT_SUBTYPE, &MFVideoFormat_H264);
 	IMFMediaType_SetUINT32(ot, &MF_MT_AVG_BITRATE, (UINT32)(kbps * 1000));
 	attr_set_2x32((IMFAttributes *)ot, &MF_MT_FRAME_SIZE,
-	              (UINT32)w, (UINT32)h);
+		(UINT32)w, (UINT32)h);
 	attr_set_2x32((IMFAttributes *)ot, &MF_MT_FRAME_RATE, (UINT32)fps, 1);
 	attr_set_2x32((IMFAttributes *)ot, &MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
 	IMFMediaType_SetUINT32(ot, &MF_MT_INTERLACE_MODE,
-	                       MFVideoInterlace_Progressive);
+		MFVideoInterlace_Progressive);
 	IMFMediaType_SetUINT32(ot, &MF_MT_MPEG2_PROFILE,
-	                       eAVEncH264VProfile_Main);
+		eAVEncH264VProfile_Main);
 	HRESULT hr = IMFTransform_SetOutputType(e->mft, 0, ot, 0);
 	IMFMediaType_Release(ot);
 	if (FAILED(hr)) { VLOG("enc SetOutputType: 0x%lx", hr); goto fail; }
@@ -186,10 +201,10 @@ vid_enc *vid_enc_new(int w, int h, int fps, int kbps) {
 	IMFMediaType_SetGUID(it, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
 	IMFMediaType_SetGUID(it, &MF_MT_SUBTYPE, &MFVideoFormat_NV12);
 	attr_set_2x32((IMFAttributes *)it, &MF_MT_FRAME_SIZE,
-	              (UINT32)w, (UINT32)h);
+		(UINT32)w, (UINT32)h);
 	attr_set_2x32((IMFAttributes *)it, &MF_MT_FRAME_RATE, (UINT32)fps, 1);
 	IMFMediaType_SetUINT32(it, &MF_MT_INTERLACE_MODE,
-	                       MFVideoInterlace_Progressive);
+		MFVideoInterlace_Progressive);
 	hr = IMFTransform_SetInputType(e->mft, 0, it, 0);
 	IMFMediaType_Release(it);
 	if (FAILED(hr)) { VLOG("enc SetInputType: 0x%lx", hr); goto fail; }
@@ -199,7 +214,7 @@ vid_enc *vid_enc_new(int w, int h, int fps, int kbps) {
 
 	if (e->hw)
 		IMFTransform_QueryInterface(e->mft, &IID_IMFMediaEventGenerator,
-		                            (void **)&e->evgen);
+			(void **)&e->evgen);
 	IMFTransform_ProcessMessage(e->mft, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
 	IMFTransform_ProcessMessage(e->mft, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
 	e->w = w; e->h = h; e->fps = fps;
@@ -219,18 +234,8 @@ static int enc_drain(struct vid_enc *e, uint8_t *out, int cap, int *is_key) {
 		IMFTransform_GetOutputStreamInfo(e->mft, 0, &osi);
 		DWORD need = osi.cbSize ? osi.cbSize : 1024 * 1024;
 
-		if (e->obuf_cap < need) {
-			if (e->obuffer) IMFMediaBuffer_Release(e->obuffer);
-			if (e->osample) IMFSample_Release(e->osample);
-			e->obuffer = NULL; e->osample = NULL;
-			if (FAILED(MFCreateMemoryBuffer(need, &e->obuffer))) return total;
-			if (FAILED(MFCreateSample(&e->osample))) {
-				IMFMediaBuffer_Release(e->obuffer); e->obuffer = NULL;
-				return total;
-			}
-			IMFSample_AddBuffer(e->osample, e->obuffer);
-			e->obuf_cap = need;
-		}
+		if (ensure_out(&e->osample, &e->obuffer, &e->obuf_cap, need))
+			return total;
 		IMFMediaBuffer_SetCurrentLength(e->obuffer, 0);
 		MFT_OUTPUT_DATA_BUFFER odb = {0};
 		odb.pSample = e->osample;
@@ -251,13 +256,12 @@ static int enc_drain(struct vid_enc *e, uint8_t *out, int cap, int *is_key) {
 			if (SUCCEEDED(IMFMediaBuffer_Lock(got, &p, &max, &len))) {
 				int has_sps = (len > 4 && (p[4] & 0x1f) == 7);
 				if (clean && !has_sps && !e->seqhdr) {
-					/* fetch SPS/PPS once from the negotiated type */
 					IMFMediaType *cur = NULL;
 					if (SUCCEEDED(IMFTransform_GetOutputCurrentType(
-					        e->mft, 0, &cur))) {
+						e->mft, 0, &cur))) {
 						UINT8 *blob = NULL; UINT32 bn = 0;
 						if (SUCCEEDED(IMFMediaType_GetAllocatedBlob(cur,
-						        &MF_MT_MPEG_SEQUENCE_HEADER, &blob, &bn)) && bn) {
+							&MF_MT_MPEG_SEQUENCE_HEADER, &blob, &bn)) && bn) {
 							e->seqhdr = malloc(bn);
 							if (e->seqhdr) {
 								memcpy(e->seqhdr, blob, bn);
@@ -269,7 +273,7 @@ static int enc_drain(struct vid_enc *e, uint8_t *out, int cap, int *is_key) {
 					}
 				}
 				if (clean && !has_sps && e->seqhdr &&
-				    total + (int)e->seqhdr_n <= cap) {
+					total + (int)e->seqhdr_n <= cap) {
 					memcpy(out + total, e->seqhdr, e->seqhdr_n);
 					total += (int)e->seqhdr_n;
 				}
@@ -286,7 +290,7 @@ static int enc_drain(struct vid_enc *e, uint8_t *out, int cap, int *is_key) {
 }
 
 int vid_enc_frame(vid_enc *e, const uint8_t *bgra, int force_key,
-                  uint8_t *out, int cap, int *is_key) {
+	uint8_t *out, int cap, int *is_key) {
 	if (!e) return -1;
 	if (is_key) *is_key = 0;
 	if (force_key && e->capi) {
@@ -297,11 +301,11 @@ int vid_enc_frame(vid_enc *e, const uint8_t *bgra, int force_key,
 	bgra_to_nv12(bgra, e->w, e->h, e->nv12);
 	LONGLONG dur = 10000000LL / e->fps;
 	IMFSample *s = mk_sample(e->nv12, (DWORD)((size_t)e->w * e->h * 3 / 2),
-	                         e->pts * dur, dur);
+		e->pts * dur, dur);
 	if (!s) return -2;
 	e->pts++;
 
-	if (e->evgen) {            /* async hardware MFT: event-driven */
+	if (e->evgen) {
 		int got_out = 0, fed = 0, total = 0, guard = 0;
 		while (!got_out && guard++ < 16) {
 			IMFMediaEvent *ev = NULL;
@@ -340,11 +344,11 @@ void vid_enc_del(vid_enc *e) {
 
 struct vid_dec {
 	IMFTransform *mft;
-	int out_w, out_h;        /* display size (aperture-cropped) */
-	int buf_w, buf_h;        /* coded size */
+	int out_w, out_h;
+	int buf_w, buf_h;
 	int64_t pts;
 	int started;
-	IMFSample *osample;      /* reused output sample */
+	IMFSample *osample;
 	IMFMediaBuffer *obuffer;
 	DWORD obuf_cap;
 };
@@ -352,10 +356,10 @@ struct vid_dec {
 static int dec_negotiate_output(struct vid_dec *d) {
 	IMFMediaType *ot = NULL;
 	for (DWORD i = 0; SUCCEEDED(IMFTransform_GetOutputAvailableType(
-	        d->mft, 0, i, &ot)); i++) {
+		d->mft, 0, i, &ot)); i++) {
 		GUID sub;
 		if (SUCCEEDED(IMFMediaType_GetGUID(ot, &MF_MT_SUBTYPE, &sub)) &&
-		    IsEqualGUID(&sub, &MFVideoFormat_NV12)) {
+			IsEqualGUID(&sub, &MFVideoFormat_NV12)) {
 			if (FAILED(IMFTransform_SetOutputType(d->mft, 0, ot, 0))) {
 				IMFMediaType_Release(ot); return -1;
 			}
@@ -365,8 +369,8 @@ static int dec_negotiate_output(struct vid_dec *d) {
 			d->out_w = (int)w; d->out_h = (int)h;
 			MFVideoArea area;
 			if (SUCCEEDED(IMFMediaType_GetBlob(ot,
-			        &MF_MT_MINIMUM_DISPLAY_APERTURE,
-			        (UINT8 *)&area, sizeof(area), NULL))) {
+				&MF_MT_MINIMUM_DISPLAY_APERTURE,
+				(UINT8 *)&area, sizeof(area), NULL))) {
 				d->out_w = area.Area.cx;
 				d->out_h = area.Area.cy;
 			}
@@ -384,7 +388,7 @@ vid_dec *vid_dec_new(void) {
 	struct vid_dec *d = calloc(1, sizeof(*d));
 	if (!d) return NULL;
 	if (FAILED(CoCreateInstance(&CLSID_CMSH264DecoderMFT, NULL,
-	        CLSCTX_INPROC_SERVER, &IID_IMFTransform, (void **)&d->mft))) {
+		CLSCTX_INPROC_SERVER, &IID_IMFTransform, (void **)&d->mft))) {
 		VLOG("h264 decoder mft unavailable");
 		free(d); return NULL;
 	}
@@ -403,18 +407,18 @@ vid_dec *vid_dec_new(void) {
 		VLOG("dec SetInputType: 0x%lx", hr);
 		IMFTransform_Release(d->mft); free(d); return NULL;
 	}
-	dec_negotiate_output(d);   /* may succeed only after first frames */
+	dec_negotiate_output(d);
 	return d;
 }
 
 int vid_dec_frame(vid_dec *d, const uint8_t *data, int len,
-                  uint8_t *out, int out_cap, int *w, int *h) {
+	uint8_t *out, int out_cap, int *w, int *h) {
 	if (!d) return -1;
 	if (!d->started) {
 		IMFTransform_ProcessMessage(d->mft,
-		    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+			MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
 		IMFTransform_ProcessMessage(d->mft,
-		    MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+			MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
 		d->started = 1;
 	}
 	IMFSample *s = mk_sample(data, (DWORD)len, d->pts * 666666LL, 666666LL);
@@ -427,18 +431,8 @@ int vid_dec_frame(vid_dec *d, const uint8_t *data, int len,
 	for (;;) {
 		if (d->buf_w == 0 && dec_negotiate_output(d) != 0) return 0;
 		DWORD need = (DWORD)((size_t)d->buf_w * d->buf_h * 3 / 2);
-		if (d->obuf_cap < need) {
-			if (d->obuffer) IMFMediaBuffer_Release(d->obuffer);
-			if (d->osample) IMFSample_Release(d->osample);
-			d->obuffer = NULL; d->osample = NULL;
-			if (FAILED(MFCreateSample(&d->osample)) ||
-			    FAILED(MFCreateMemoryBuffer(need, &d->obuffer))) {
-				if (d->osample) { IMFSample_Release(d->osample); d->osample = NULL; }
-				return -2;
-			}
-			IMFSample_AddBuffer(d->osample, d->obuffer);
-			d->obuf_cap = need;
-		}
+		if (ensure_out(&d->osample, &d->obuffer, &d->obuf_cap, need))
+			return -2;
 		IMFMediaBuffer_SetCurrentLength(d->obuffer, 0);
 		MFT_OUTPUT_DATA_BUFFER odb = {0};
 		odb.pSample = d->osample;
@@ -453,7 +447,7 @@ int vid_dec_frame(vid_dec *d, const uint8_t *data, int len,
 			return 0;
 		if (FAILED(hr))
 			return -3;
-		/* got a picture */
+
 		int ok = 0;
 		if ((int64_t)d->out_w * d->out_h * 4 <= out_cap) {
 			IMFMediaBuffer *got = NULL;
@@ -463,8 +457,8 @@ int vid_dec_frame(vid_dec *d, const uint8_t *data, int len,
 				if (SUCCEEDED(IMFMediaBuffer_Lock(got, &p, &bmax, &blen))) {
 					const uint8_t *Y = p;
 					const uint8_t *UV = p + (size_t)d->buf_w * d->buf_h;
-					nv12_to_bgra(Y, d->buf_w, UV, d->buf_w,
-					             d->out_w, d->out_h, out);
+					vid_nv12_to_bgra(Y, d->buf_w, UV, d->buf_w,
+						d->out_w, d->out_h, out);
 					IMFMediaBuffer_Unlock(got);
 					*w = d->out_w; *h = d->out_h;
 					ok = 1;

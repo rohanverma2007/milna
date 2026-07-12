@@ -38,33 +38,45 @@ type member struct {
 	pub   string
 	room  string
 	conn  net.Conn
-	wmu   sync.Mutex // serializes writes to conn
+	wmu   sync.Mutex
 	token [16]byte
-	udp   *net.UDPAddr // bound media address (nil until hello)
-	want  int          // simulcast: which video layer this member receives
+	udp   *net.UDPAddr
+	want  int
 }
 
 func (m *member) send(v msg) {
 	b, _ := json.Marshal(v)
 	m.wmu.Lock()
 	defer m.wmu.Unlock()
+
+	m.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	m.conn.Write(append(b, '\n'))
 }
 
 type hub struct {
 	mu      sync.Mutex
-	members map[string]*member            // id -> member
-	rooms   map[string]map[string]*member // room -> id -> member
+	members map[string]*member
+	rooms   map[string]map[string]*member
 	byToken map[[16]byte]*member
-	byAddr  map[string]*member // udp addr string -> member
+	byAddr  map[string]*member
 	udp     *net.UDPConn
 	nextID  int
 }
 
+type delivery struct {
+	to *member
+	v  msg
+}
+
+func deliver(d []delivery) {
+	for _, x := range d {
+		x.to.send(x.v)
+	}
+}
+
 func (h *hub) join(m *member, room, name, pub string) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.leaveLocked(m)
+	out := h.leaveLocked(m)
 
 	m.room, m.name, m.pub = room, name, pub
 	if h.rooms[room] == nil {
@@ -73,11 +85,13 @@ func (h *hub) join(m *member, room, name, pub string) {
 
 	const maxRoom = 16
 	if len(h.rooms[room]) >= maxRoom {
-		m.send(msg{Type: "full"})
 		m.room = ""
+		out = append(out, delivery{m, msg{Type: "full"}})
+		h.mu.Unlock()
+		deliver(out)
 		return
 	}
-	// pick the lowest free slot (u8, room-scoped)
+
 	used := map[int]bool{}
 	for _, o := range h.rooms[room] {
 		used[o.slot] = true
@@ -89,22 +103,26 @@ func (h *hub) join(m *member, room, name, pub string) {
 		}
 	}
 	for _, o := range h.rooms[room] {
-		m.send(msg{Type: "peer", ID: o.id, Slot: o.slot, Name: o.name, Pub: o.pub})
-		o.send(msg{Type: "peer-joined", ID: m.id, Slot: m.slot, Name: m.name, Pub: m.pub})
+		out = append(out, delivery{m, msg{Type: "peer", ID: o.id, Slot: o.slot, Name: o.name, Pub: o.pub}})
+		out = append(out, delivery{o, msg{Type: "peer-joined", ID: m.id, Slot: m.slot, Name: m.name, Pub: m.pub}})
 	}
 	h.rooms[room][m.id] = m
+	n := len(h.rooms[room])
+	h.mu.Unlock()
+	deliver(out)
 	log.Printf("%s (%s) joined %s slot %d (%d in room)",
-		m.id, m.name, room, m.slot, len(h.rooms[room]))
+		m.id, m.name, room, m.slot, n)
 }
 
-func (h *hub) leaveLocked(m *member) {
+func (h *hub) leaveLocked(m *member) []delivery {
 	if m.room == "" {
-		return
+		return nil
 	}
+	var out []delivery
 	if r := h.rooms[m.room]; r != nil {
 		delete(r, m.id)
 		for _, o := range r {
-			o.send(msg{Type: "peer-left", ID: m.id, Slot: m.slot})
+			out = append(out, delivery{o, msg{Type: "peer-left", ID: m.id, Slot: m.slot}})
 		}
 		if len(r) == 0 {
 			delete(h.rooms, m.room)
@@ -115,6 +133,7 @@ func (h *hub) leaveLocked(m *member) {
 		m.udp = nil
 	}
 	m.room = ""
+	return out
 }
 
 func (h *hub) relayCtl(from *member, to string, v msg) {
@@ -141,7 +160,7 @@ func (h *hub) udpLoop() {
 			continue
 		}
 		switch buf[1] {
-		case 1: // hello: bind addr by token, echo back
+		case 1:
 			if n < 8+16 {
 				continue
 			}
@@ -156,8 +175,8 @@ func (h *hub) udpLoop() {
 				h.byAddr[addr.String()] = m
 			}
 			h.mu.Unlock()
-			h.udp.WriteToUDP(buf[:n], addr) // confirm
-		case 2, 3, 4: 
+			h.udp.WriteToUDP(buf[:n], addr)
+		case 2, 3, 4:
 			layer := -1
 			if buf[1] == 3 {
 				layer = int(buf[3]>>1) & 3
@@ -208,22 +227,25 @@ func (h *hub) serve(conn net.Conn) {
 			m.send(msg{Type: "joined", Slot: m.slot})
 		case "leave":
 			h.mu.Lock()
-			h.leaveLocked(m)
+			out := h.leaveLocked(m)
 			h.mu.Unlock()
+			deliver(out)
 		case "key", "kfreq":
 			h.relayCtl(m, v.To, v)
-		case "state": // mute/deafen: broadcast to everyone else in the room
+		case "state":
+			var out []delivery
 			h.mu.Lock()
 			v.From = m.id
 			if r := h.rooms[m.room]; r != nil {
 				for _, o := range r {
 					if o != m {
-						o.send(v)
+						out = append(out, delivery{o, v})
 					}
 				}
 			}
 			h.mu.Unlock()
-		case "layer": // simulcast subscription: which layer to receive
+			deliver(out)
+		case "layer":
 			h.mu.Lock()
 			if v.Want >= 0 && v.Want <= 3 {
 				m.want = v.Want
@@ -233,10 +255,11 @@ func (h *hub) serve(conn net.Conn) {
 	}
 
 	h.mu.Lock()
-	h.leaveLocked(m)
+	out := h.leaveLocked(m)
 	delete(h.members, m.id)
 	delete(h.byToken, m.token)
 	h.mu.Unlock()
+	deliver(out)
 	conn.Close()
 	log.Printf("%s disconnected", m.id)
 }
@@ -257,6 +280,9 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+
+	h.udp.SetReadBuffer(1 << 20)
+	h.udp.SetWriteBuffer(1 << 20)
 	go h.udpLoop()
 
 	l, err := net.Listen("tcp", port)

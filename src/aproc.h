@@ -2,7 +2,7 @@
 #define APROC_H
 #include <stdint.h>
 
-#define APROC_FRAME 480   /* 10ms @ 48k — process in these units */
+#define APROC_FRAME 480
 
 int  aproc_init(void);
 void aproc_free(void);

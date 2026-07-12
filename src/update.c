@@ -10,7 +10,7 @@ static int run_argv(char *const argv[]);
 
 #ifndef MILNA_PUBKEY
 #define MILNA_PUBKEY 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, \
-                     0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0
+	0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0
 #endif
 static const unsigned char SIGN_PUBKEY[32] = { MILNA_PUBKEY };
 
@@ -28,7 +28,7 @@ static int signify_sig_bytes(const char *path, unsigned char sig[64]) {
 		char *nl = strpbrk(line, "\r\n"); if (nl) *nl = 0;
 		unsigned char raw[128]; size_t rawlen = 0;
 		if (sodium_base642bin(raw, sizeof(raw), line, strlen(line),
-		        NULL, &rawlen, NULL, sodium_base64_VARIANT_ORIGINAL) != 0)
+			NULL, &rawlen, NULL, sodium_base64_VARIANT_ORIGINAL) != 0)
 			break;
 		if (rawlen != 2 + 8 + 64) break;
 		memcpy(sig, raw + 10, 64);
@@ -55,10 +55,10 @@ static int verify_file(const char *file, const char *sigpath) {
 	fclose(f);
 	if (rd != (size_t)sz) { free(buf); return -1; }
 	int ok = crypto_sign_verify_detached(sig, buf, (size_t)sz,
-	                                      SIGN_PUBKEY) == 0;
+		SIGN_PUBKEY) == 0;
 	free(buf);
 	if (!ok) fprintf(stderr, "[milna] update: SIGNATURE VERIFY FAILED — "
-	                 "refusing to install\n");
+		"refusing to install\n");
 	return ok ? 0 : -1;
 }
 
@@ -68,10 +68,10 @@ static int fetch_and_verify(const char *url, const char *localfile) {
 	snprintf(sigurl, sizeof(sigurl), "%s.sig", url);
 	snprintf(sigfile, sizeof(sigfile), "%s.sig", localfile);
 	char *sv[] = { (char*)"curl", (char*)"-fsSL", (char*)"--max-time",
-	               (char*)"30", sigurl, (char*)"-o", sigfile, NULL };
+		(char*)"30", sigurl, (char*)"-o", sigfile, NULL };
 	if (run_argv(sv) != 0) {
 		fprintf(stderr, "[milna] update: could not fetch signature %s\n",
-		        sigurl);
+			sigurl);
 		return -1;
 	}
 	int r = verify_file(localfile, sigfile);
@@ -108,8 +108,8 @@ static void *update_run_blocking_thunk(void *a);
 static char g_self[1024];
 static char g_new[1024];
 
-static int bundle_path(char *out, size_t cap) {
 #ifdef __APPLE__
+static int bundle_path(char *out, size_t cap) {
 	const char *marker = ".app/Contents/MacOS/";
 	char tmp[1024];
 	snprintf(tmp, sizeof(tmp), "%s", g_self);
@@ -118,10 +118,8 @@ static int bundle_path(char *out, size_t cap) {
 	p[4] = 0;
 	snprintf(out, cap, "%s", tmp);
 	return 1;
-#else
-	(void)out; (void)cap; return 0;
-#endif
 }
+#endif
 static volatile int g_ready;
 static char g_latest[32];
 static char g_localver[32];
@@ -148,7 +146,6 @@ static void self_path(char *out, size_t cap) {
 #elif defined(__APPLE__)
 	char raw[1024]; uint32_t sz = sizeof(raw);
 	if (_NSGetExecutablePath(raw, &sz) != 0) { out[0] = 0; return; }
-
 	if (!realpath(raw, out)) snprintf(out, cap, "%s", raw);
 #else
 	ssize_t n = readlink("/proc/self/exe", out, cap - 1);
@@ -159,7 +156,6 @@ static void self_path(char *out, size_t cap) {
 #ifdef _WIN32
 #include <process.h>
 static int run_argv(char *const argv[]) {
-
 	intptr_t r = _spawnvp(_P_WAIT, argv[0], (const char *const *)argv);
 	return r == 0 ? 0 : -1;
 }
@@ -180,7 +176,7 @@ static int run_argv(char *const argv[]) {
 static int fetch_version(char *buf, size_t cap) {
 	char vp[1100]; snprintf(vp, sizeof(vp), "%s.ver", g_self);
 	char *argv[] = { (char*)"curl", (char*)"-fsSL", (char*)"--max-time",
-	                 (char*)"8", (char*)VER_URL, (char*)"-o", vp, NULL };
+		(char*)"8", (char*)VER_URL, (char*)"-o", vp, NULL };
 	if (run_argv(argv) != 0) { remove(vp); return -1; }
 	FILE *f = fopen(vp, "r");
 	if (!f) return -1;
@@ -214,7 +210,7 @@ void update_run_blocking(void) {
 	char remote[32];
 	if (fetch_version(remote, sizeof(remote)) != 0) {
 		fprintf(stderr, "[milna] update: version check failed (no net / "
-		        "url unreachable)\n");
+			"url unreachable)\n");
 		return;
 	}
 	fprintf(stderr, "[milna] update: local=%s remote=%s\n", local, remote);
@@ -223,28 +219,25 @@ void update_run_blocking(void) {
 		return;
 	}
 	fprintf(stderr, "[milna] update: downloading %s%s%s ...\n",
-	        BIN_BASE, PLAT, EXE);
+		BIN_BASE, PLAT, EXE);
 	char url[1200];
 #ifdef __APPLE__
 	char bp[1024];
 	int in_bundle = bundle_path(bp, sizeof(bp));
 	if (in_bundle) {
-
 		snprintf(url, sizeof(url), "%smacos-app.zip", BIN_BASE);
 		char zip[1100]; snprintf(zip, sizeof(zip), "%s.zip", g_new);
 		char *dz[] = { (char*)"curl", (char*)"-fsSL", (char*)"--max-time",
-		               (char*)"180", url, (char*)"-o", zip, NULL };
+			(char*)"180", url, (char*)"-o", zip, NULL };
 		fprintf(stderr, "[milna] update: bundle mode, fetching %s\n", url);
 		if (run_argv(dz) != 0) {
 			fprintf(stderr, "[milna] update: DOWNLOAD FAILED — is "
-			        "milna-macos-app.zip on the vps?\n");
+				"milna-macos-app.zip on the vps?\n");
 			remove(zip); return;
 		}
-
 		char *xz[] = { (char*)"xattr", (char*)"-d",
-		               (char*)"com.apple.quarantine", zip, NULL };
+			(char*)"com.apple.quarantine", zip, NULL };
 		run_argv(xz);
-
 		if (fetch_and_verify(url, zip) != 0) {
 			remove(zip); return;
 		}
@@ -253,27 +246,25 @@ void update_run_blocking(void) {
 		g_ready = 1;
 		pthread_mutex_unlock(&g_mu);
 		fprintf(stderr, "[milna] update: %s (bundle) downloaded, banner "
-		        "will show\n", remote);
+			"will show\n", remote);
 		return;
 	}
 #endif
 	snprintf(url, sizeof(url), "%s%s%s", BIN_BASE, PLAT, EXE);
 	char *dargv[] = { (char*)"curl", (char*)"-fsSL", (char*)"--max-time",
-	                  (char*)"120", url, (char*)"-o", g_new, NULL };
+		(char*)"120", url, (char*)"-o", g_new, NULL };
 	if (run_argv(dargv) != 0) {
 		fprintf(stderr, "[milna] update: DOWNLOAD FAILED — is %s "
-		        "uploaded to the vps?\n", url);
+			"uploaded to the vps?\n", url);
 		remove(g_new); return;
 	}
-
 	if (fetch_and_verify(url, g_new) != 0) {
 		remove(g_new); return;
 	}
 #ifndef _WIN32
 	chmod(g_new, 0755);
-
 	char *xargv[] = { (char*)"xattr", (char*)"-d",
-	                  (char*)"com.apple.quarantine", g_new, NULL };
+		(char*)"com.apple.quarantine", g_new, NULL };
 	run_argv(xargv);
 #endif
 	pthread_mutex_lock(&g_mu);
@@ -291,7 +282,6 @@ void update_init(const char *local_version) {
 	fprintf(stderr, "[milna] update_init: self=%s\n", g_self);
 
 #ifdef __APPLE__
-
 	{
 		char bp[1024];
 		char zip[1100]; snprintf(zip, sizeof(zip), "%s.zip", g_new);
@@ -299,31 +289,28 @@ void update_init(const char *local_version) {
 		if (z && bundle_path(bp, sizeof(bp))) {
 			fclose(z);
 			fprintf(stderr, "[milna] update: staged bundle zip found, "
-			        "launching swap helper for %s\n", bp);
-
+				"launching swap helper for %s\n", bp);
 			char hp[] = "/tmp/milna_update.XXXXXX";
 			int hfd = mkstemp(hp);
 			FILE *h = (hfd >= 0) ? fdopen(hfd, "w") : NULL;
 			if (h) {
 				fchmod(hfd, 0700);
-
 				fprintf(h,
-				    "#!/bin/sh\n"
-				    "pid=\"$1\"; app=\"$2\"; zip=\"$3\"\n"
-				    "for i in $(seq 1 50); do kill -0 \"$pid\" 2>/dev/null || break; sleep 0.1; done\n"
-				    "tmp=$(mktemp -d /tmp/milna.XXXXXX) || exit 1\n"
-				    "if ! /usr/bin/unzip -oq \"$zip\" -d \"$tmp\"; then rm -rf \"$tmp\"; exit 1; fi\n"
-				    "newapp=$(find \"$tmp\" -maxdepth 2 -name '*.app' -type d | head -1)\n"
-				    "[ -n \"$newapp\" ] || { rm -rf \"$tmp\"; exit 1; }\n"
-				    "/usr/bin/xattr -cr \"$newapp\" 2>/dev/null\n"
-				    "rm -rf \"$app.old\"\n"
-				    "mv \"$app\" \"$app.old\" 2>/dev/null\n"
-				    "if ! mv \"$newapp\" \"$app\"; then mv \"$app.old\" \"$app\"; rm -rf \"$tmp\"; exit 1; fi\n"
-				    "/usr/bin/codesign --force --deep --sign - \"$app\" 2>/dev/null\n"
-				    "rm -rf \"$app.old\" \"$tmp\" \"$zip\"\n"
-				    "/usr/bin/open \"$app\"\n");
+					"#!/bin/sh\n"
+					"pid=\"$1\"; app=\"$2\"; zip=\"$3\"\n"
+					"for i in $(seq 1 50); do kill -0 \"$pid\" 2>/dev/null || break; sleep 0.1; done\n"
+					"tmp=$(mktemp -d /tmp/milna.XXXXXX) || exit 1\n"
+					"if ! /usr/bin/unzip -oq \"$zip\" -d \"$tmp\"; then rm -rf \"$tmp\"; exit 1; fi\n"
+					"newapp=$(find \"$tmp\" -maxdepth 2 -name '*.app' -type d | head -1)\n"
+					"[ -n \"$newapp\" ] || { rm -rf \"$tmp\"; exit 1; }\n"
+					"/usr/bin/xattr -cr \"$newapp\" 2>/dev/null\n"
+					"rm -rf \"$app.old\"\n"
+					"mv \"$app\" \"$app.old\" 2>/dev/null\n"
+					"if ! mv \"$newapp\" \"$app\"; then mv \"$app.old\" \"$app\"; rm -rf \"$tmp\"; exit 1; fi\n"
+					"/usr/bin/codesign --force --deep --sign - \"$app\" 2>/dev/null\n"
+					"rm -rf \"$app.old\" \"$tmp\" \"$zip\"\n"
+					"/usr/bin/open \"$app\"\n");
 				fclose(h);
-
 				char pidbuf[16];
 				snprintf(pidbuf, sizeof(pidbuf), "%d", (int)getpid());
 				char *hv[] = { (char*)"/bin/sh", hp, pidbuf, bp, zip, NULL };
@@ -334,7 +321,7 @@ void update_init(const char *local_version) {
 					_exit(127);
 				}
 				fprintf(stderr, "[milna] update: helper spawned, quitting "
-				        "for bundle swap\n");
+					"for bundle swap\n");
 				_exit(0);
 			}
 		} else if (z) fclose(z);
@@ -343,7 +330,7 @@ void update_init(const char *local_version) {
 
 	FILE *t = fopen(g_new, "rb");
 	fprintf(stderr, "[milna] update_init: pending .new %s\n",
-	        t ? "FOUND — promoting" : "none");
+		t ? "FOUND — promoting" : "none");
 	if (t) {
 		fclose(t);
 #ifdef _WIN32
@@ -352,38 +339,32 @@ void update_init(const char *local_version) {
 		MoveFileA(g_self, old);
 		if (MoveFileA(g_new, g_self) == 0)
 			MoveFileA(old, g_self);
-		else
-
-			;
 #else
 		if (rename(g_new, g_self) != 0) {
 			fprintf(stderr, "[milna] update: PROMOTE FAILED (%s) — is %s "
-			        "in a writable location (not /Applications)?\n",
-			        strerror(errno), g_self);
+				"in a writable location (not /Applications)?\n",
+				strerror(errno), g_self);
 		} else {
-
 			fprintf(stderr, "[milna] update: promoted, relaunching\n");
 #ifdef __APPLE__
-
 			{
 				char bundle[1024];
 				snprintf(bundle, sizeof(bundle), "%s", g_self);
 				char *p = strstr(bundle, ".app/Contents/MacOS/");
 				if (p) {
 					p[4] = 0;
-
 					char *cs[] = { (char*)"codesign", (char*)"--force",
-					               (char*)"--sign", (char*)"-", bundle, NULL };
+						(char*)"--sign", (char*)"-", bundle, NULL };
 					int rc = run_argv(cs);
 					fprintf(stderr, "[milna] update: re-signed bundle "
-					        "(%s, rc=%d)\n", bundle, rc);
+						"(%s, rc=%d)\n", bundle, rc);
 				}
 			}
 #endif
 			char *av[] = { g_self, NULL };
 			execv(g_self, av);
 			fprintf(stderr, "[milna] update: re-exec failed (%s)\n",
-			        strerror(errno));
+				strerror(errno));
 		}
 #endif
 	}
@@ -392,7 +373,6 @@ void update_init(const char *local_version) {
 }
 
 #ifdef __APPLE__
-
 void update_dispatch_bg(void);
 #endif
 
@@ -406,13 +386,12 @@ void update_check_async(void) {
 #else
 	pthread_t th;
 	if (pthread_create(&th, NULL,
-	        (void *(*)(void *))(void *)update_run_blocking_thunk, NULL) == 0)
+		(void *(*)(void *))(void *)update_run_blocking_thunk, NULL) == 0)
 		pthread_detach(th);
 #endif
 }
 
 #ifndef __APPLE__
-
 static void *update_run_blocking_thunk(void *a) {
 	(void)a; update_run_blocking(); return NULL;
 }

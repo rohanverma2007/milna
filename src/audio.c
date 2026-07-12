@@ -11,160 +11,163 @@
 
 #define SR        48000
 #define CH        1
-#define FRAME     480            /* 10ms @ 48k — opus frame */
+#define FRAME     480
 #define MAX_PKT   4000
-#define RING_SAMP (FRAME * 64)   /* ~1.3s of buffered playback max */
+#define RING_SAMP (FRAME * 64)
 
 static struct {
-	ma_device cap_dev;   /* capture-only device */
-	ma_device play_dev;  /* playback-only device */
+	ma_device cap_dev;
+	ma_device play_dev;
 	OpusEncoder *enc;
-	OpusDecoder *dec[16];          /* one decoder per sender slot */
+	OpusDecoder *dec[16];
 
-	int last_seq[16], expect_seq[16], have_seq[16];   /* FEC loss detect */
+	int expect_seq[16], have_seq[16];
 	audio_sink_fn sink;
-	audio_sink_fn share_sink;      /* screenshare/system audio send path */
+	audio_sink_fn share_sink;
 	void *user;
 	atomic_int muted;
-	atomic_int deafened;   /* silence ALL incoming audio */
-	atomic_int reset_slot[16];  /* undeafen: clear slot state on udp thread */
-	atomic_int gain[32];   /* 0-15 voice vol, 16-31 screenshare vol (percent) */
+	atomic_int deafened;
+	atomic_int reset_slot[32];
+
+	atomic_int gain[32];
 	int gain_init[32];
 
 	_Atomic int mix[RING_SAMP];
-	atomic_size_t r;               /* global read cursor (samples) */
-	size_t wcur[32];               /* per-slot write cursors (0-15 voice, 16-31 share) */
+	atomic_size_t r;
+	size_t wcur[32];
 
-	/* device selection (guarded by being main/ui-thread only) */
 	ma_context ctx;
 	int ctx_up;
 	ma_device_id cap_id, play_id;
 	int have_cap_id, have_play_id;
 	char cap_name[64], play_name[64];
 
-	/* capture accumulator */
 	int16_t cap[FRAME];
 	int cap_n;
 
-	int started;
+	atomic_int started;
 } A;
 
-static int jb_min, jb_def, jb_max, jb_shrink_margin, jb_win;
-static void jb_init_profile(void) {
-	jb_min = FRAME * 4;     /* 40ms floor  — never thinner than this   */
-	jb_def = FRAME * 7;     /* 70ms start  — comfortable opening cushion */
-	jb_max = FRAME * 20;    /* 200ms ceiling under heavy bufferbloat    */
-	jb_shrink_margin = 5;   /* need 50ms consistent surplus to shrink   */
-	jb_win = 750;           /* ~7.5s adaptation: calm, shrinks rarely   */
-}
-
-#define MIX_LEAD_MIN (FRAME * 2)   /* 20ms floor (was 10 — too thin for
-                                    * bursty links; caused resync glitch) */
-#define MIX_LEAD_DEF (FRAME * 4)   /* 40ms starting lead per sender */
-#define MIX_LEAD_MAX (FRAME * 10)  /* 100ms ceiling under heavy jitter */
-#define MIX_MAXAHEAD (FRAME * 10)  /* hard backlog cap */
-#define MIX_WIN      500           /* adaptation window: ~5s (slower, calmer) */
+enum {
+	JB_MIN = FRAME * 4,
+	JB_DEF = FRAME * 7,
+	JB_MAX = FRAME * 20,
+	JB_SHRINK_MARGIN = 5,
+	JB_WIN = 750,
+	JB_MAXAHEAD = JB_MAX + FRAME * 5
+};
 
 static struct {
-	size_t lead[32];               /* current target lead, samples */
-	long minsl[32];                /* min slack seen this window */
-	int cnt[32];                   /* packets this window */
-	int repos[32];                 /* repositions (audible clicks) */
+	size_t lead[32];
+	long minsl[32];
+	int cnt[32];
+	int repos[32];
+	int shrink[32];
+	int drain[32];
 } J;
 
 static void mix_add(int slot, const int16_t *pcm, size_t n) {
 	size_t r = atomic_load_explicit(&A.r, memory_order_acquire);
 	size_t w = A.wcur[slot];
 	int fresh = 0;
-	if (J.lead[slot] == 0) { J.lead[slot] = jb_def;
-	                         J.minsl[slot] = (long)RING_SAMP; fresh = 1; }
+	if (J.lead[slot] == 0) {
+		J.lead[slot] = JB_DEF;
+		J.minsl[slot] = (long)RING_SAMP;
+		fresh = 1;
+	}
 
 	long slack = (long)(w - r);
-	int reposition = fresh || slack < (long)FRAME       /* underran (late) */
-	              || slack > (long)MIX_MAXAHEAD;          /* ran away */
+
+	if (!fresh) {
+		if (J.drain[slot]) {
+			if (slack > (long)J.lead[slot]) return;
+			J.drain[slot] = 0;
+		} else if (slack > JB_MAXAHEAD) {
+			J.drain[slot] = 1;
+			J.repos[slot]++;
+			return;
+		}
+	}
+
+	int reposition = fresh || slack < (long)(FRAME * 2);
 	if (reposition) {
-		if (!fresh && slack < (long)FRAME && J.lead[slot] < jb_max) {
-			J.lead[slot] += FRAME;        /* late: ask for more cushion */
+		if (!fresh && J.lead[slot] < (size_t)JB_MAX) {
+			J.lead[slot] += FRAME;
 			J.repos[slot]++;
 		}
 		w = r + J.lead[slot];
 		slack = (long)J.lead[slot];
 		J.minsl[slot] = (long)RING_SAMP; J.cnt[slot] = 0;
+		J.shrink[slot] = 0;
 	}
 
 	if (slack < J.minsl[slot]) J.minsl[slot] = slack;
-	if (++J.cnt[slot] >= jb_win) {
+	if (++J.cnt[slot] >= JB_WIN) {
 		J.cnt[slot] = 0;
-		if (J.minsl[slot] > (long)(J.lead[slot] + jb_shrink_margin * FRAME) &&
-		    J.lead[slot] > jb_min) {
-			J.lead[slot] -= FRAME;
-			J.minsl[slot] = (long)RING_SAMP;
-			return;        /* frame intentionally not written */
-		}
+		if (J.minsl[slot] > (long)(J.lead[slot] + JB_SHRINK_MARGIN * FRAME) &&
+			J.lead[slot] > (size_t)JB_MIN)
+			J.shrink[slot] = 1;
 		J.minsl[slot] = (long)RING_SAMP;
 	}
 
+	if (J.shrink[slot] && J.lead[slot] > (size_t)JB_MIN) {
+		int quiet = 1;
+		for (size_t i = 0; i < n; i++)
+			if (pcm[i] > 300 || pcm[i] < -300) { quiet = 0; break; }
+		if (quiet) {
+			J.shrink[slot] = 0;
+			J.lead[slot] -= FRAME;
+			return;
+		}
+	}
+
 	int g = atomic_load_explicit(&A.gain[slot], memory_order_relaxed);
-	if (g == 0 && !A.gain_init[slot]) g = 100;   /* default unity */
+	if (g == 0 && !A.gain_init[slot]) g = 100;
 	for (size_t i = 0; i < n; i++) {
 		int v = pcm[i] * g / 100;
 		atomic_fetch_add_explicit(&A.mix[(w + i) % RING_SAMP], v,
-		                          memory_order_relaxed);
+			memory_order_relaxed);
 	}
 	A.wcur[slot] = w + n;
 }
 
 static void mix_read(int16_t *dst, size_t n) {
 	size_t r = atomic_load_explicit(&A.r, memory_order_relaxed);
-	int loud = 0;
 	for (size_t i = 0; i < n; i++) {
 		int v = atomic_exchange_explicit(&A.mix[(r + i) % RING_SAMP], 0,
-		                                 memory_order_relaxed);
-		if (v > 500 || v < -500) loud = 1;
+			memory_order_relaxed);
 		dst[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
 	}
 	atomic_store_explicit(&A.r, r + n, memory_order_release);
-	static int announced;
-	if (loud && !announced) {
-		fprintf(stderr, "[milna] playing remote audio\n");
-		announced = 1;
-	}
 }
 
 static void on_frame(int16_t *pcm) {
+	aproc_capture(pcm);
 	if (atomic_load_explicit(&A.muted, memory_order_relaxed)) return;
-	aproc_capture(pcm);   /* FRAME == APROC_FRAME == 10ms now */
-	{
-		static int mic_live;
-		if (!mic_live)
-			for (int i = 0; i < FRAME; i++)
-				if (pcm[i] > 500 || pcm[i] < -500) {
-					fprintf(stderr, "[milna] mic capturing (signal "
-					        "detected)\n");
-					mic_live = 1;
-					break;
-				}
-	}
 	uint8_t pkt[MAX_PKT];
 	int n = opus_encode(A.enc, pcm, FRAME, pkt, sizeof(pkt));
 	if (n > 0 && A.sink) A.sink(pkt, n, A.user);
 }
 
 static OpusEncoder *share_enc;
-static OpusDecoder *share_dec[16];   /* per-slot stereo music decoders */
+static OpusDecoder *share_dec[16];
+static int share_expect_seq[16], share_have_seq[16];
 static _Atomic int share_audio_on;
 
 int audio_share_start(void) {
-	if (share_enc) return 0;
-	int err;
-	share_enc = opus_encoder_create(SR, 1, OPUS_APPLICATION_AUDIO, &err);
-	if (err != OPUS_OK) { share_enc = NULL; return -1; }
-	opus_encoder_ctl(share_enc, OPUS_SET_BITRATE(32000));
-	opus_encoder_ctl(share_enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_MUSIC));
-	opus_encoder_ctl(share_enc, OPUS_SET_INBAND_FEC(1));
-	opus_encoder_ctl(share_enc, OPUS_SET_PACKET_LOSS_PERC(10));
+	if (!share_enc) {
+		int err;
+		share_enc = opus_encoder_create(SR, 1, OPUS_APPLICATION_AUDIO, &err);
+		if (err != OPUS_OK) { share_enc = NULL; return -1; }
+		opus_encoder_ctl(share_enc, OPUS_SET_BITRATE(32000));
+		opus_encoder_ctl(share_enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_MUSIC));
+		opus_encoder_ctl(share_enc, OPUS_SET_INBAND_FEC(1));
+		opus_encoder_ctl(share_enc, OPUS_SET_PACKET_LOSS_PERC(10));
+		fprintf(stderr, "[milna] share audio: encoder up (mono 32k music)\n");
+	} else {
+		opus_encoder_ctl(share_enc, OPUS_RESET_STATE);
+	}
 	atomic_store(&share_audio_on, 1);
-	fprintf(stderr, "[milna] share audio: encoder up (mono 32k music)\n");
 	return 0;
 }
 
@@ -183,28 +186,18 @@ int audio_share_get_gain(int slot) {
 
 void audio_share_stop(void) {
 	atomic_store(&share_audio_on, 0);
-	if (share_enc) { opus_encoder_destroy(share_enc); share_enc = NULL; }
-	for (int i = 0; i < 16; i++)
-		if (share_dec[i]) { opus_decoder_destroy(share_dec[i]); share_dec[i] = NULL; }
 }
 
 void audio_share_feed(const int16_t *stereo, int frames) {
 	if (!atomic_load_explicit(&share_audio_on, memory_order_relaxed)) return;
 	if (!share_enc || frames != FRAME) return;
-	/* downmix interleaved stereo capture -> mono for the 32k mono encoder */
+
 	int16_t mono[FRAME];
 	for (int i = 0; i < FRAME; i++)
 		mono[i] = (int16_t)(((int)stereo[2*i] + stereo[2*i+1]) / 2);
 	uint8_t pkt[MAX_PKT];
 	int n = opus_encode(share_enc, mono, FRAME, pkt, sizeof(pkt));
-	if (n > 0 && A.share_sink) {
-		static int sent;
-		if (sent == 0)
-			fprintf(stderr, "[milna] share audio: first frame SENT (%d b)\n", n);
-		if ((++sent % 500) == 0)   /* ~every 5s */
-			fprintf(stderr, "[milna] share audio: sent %d frames\n", sent);
-		A.share_sink(pkt, n, A.user);
-	}
+	if (n > 0 && A.share_sink) A.share_sink(pkt, n, A.user);
 }
 
 static void cap_cb(ma_device *d, void *out, const void *in, ma_uint32 nframes) {
@@ -215,29 +208,23 @@ static void cap_cb(ma_device *d, void *out, const void *in, ma_uint32 nframes) {
 		if (A.cap_n == FRAME) { on_frame(A.cap); A.cap_n = 0; }
 	}
 }
+static int16_t play_ref[APROC_FRAME];
+static int play_ref_n;
+
 static void play_cb(ma_device *d, void *out, const void *in, ma_uint32 nframes) {
 	(void)d; (void)in;
 	int16_t *spk = (int16_t *)out;
-	static int logged;
-	if (!logged) {
-		fprintf(stderr, "[milna] playback callback: %u frames/call\n",
-		        (unsigned)nframes);
-		logged = 1;
-	}
-	mix_read(spk, nframes);   /* drains nframes samples; grid-independent */
+	mix_read(spk, nframes);
 
 	if (atomic_load_explicit(&A.deafened, memory_order_relaxed))
 		memset(spk, 0, (size_t)nframes * sizeof(int16_t));
 
-	static int16_t ref[APROC_FRAME];
-	static int ref_n = 0;
 	for (ma_uint32 i = 0; i < nframes; i++) {
-		ref[ref_n++] = spk[i];
-		if (ref_n == APROC_FRAME) { aproc_playback(ref); ref_n = 0; }
+		play_ref[play_ref_n++] = spk[i];
+		if (play_ref_n == APROC_FRAME) { aproc_playback(play_ref); play_ref_n = 0; }
 	}
 }
 
-/* ---- public api ---- */
 static int ensure_ctx(void) {
 	if (A.ctx_up) return 0;
 	if (ma_context_init(NULL, 0, NULL, &A.ctx) != MA_SUCCESS) return -1;
@@ -264,14 +251,14 @@ static int select_apply(int capture, const ma_device_info *info) {
 		return 0;
 	if (capture) {
 		if (info) { A.cap_id = info->id; A.have_cap_id = 1;
-		            snprintf(A.cap_name, 64, "%s", info->name); }
+			snprintf(A.cap_name, 64, "%s", info->name); }
 		else      { A.have_cap_id = 0; A.cap_name[0] = 0; }
 	} else {
 		if (info) { A.play_id = info->id; A.have_play_id = 1;
-		            snprintf(A.play_name, 64, "%s", info->name); }
+			snprintf(A.play_name, 64, "%s", info->name); }
 		else      { A.have_play_id = 0; A.play_name[0] = 0; }
 	}
-	if (A.started) {                 /* live switch: restart on new device */
+	if (atomic_load_explicit(&A.started, memory_order_relaxed)) {
 		audio_sink_fn s = A.sink; void *u = A.user;
 		int muted = atomic_load(&A.muted);
 		audio_stop();
@@ -279,7 +266,7 @@ static int select_apply(int capture, const ma_device_info *info) {
 		atomic_store(&A.muted, muted);
 		if (r != 0)
 			fprintf(stderr, "[milna] AUDIO RESTART FAILED (%d) — "
-			        "no devices running\n", r);
+				"no devices running\n", r);
 		return r;
 	}
 	return 0;
@@ -308,7 +295,7 @@ int audio_select_by_name(int capture, const char *name) {
 	for (int i = 0; i < n; i++)
 		if (!strcmp(src[i].name, name))
 			return select_apply(capture, &src[i]);
-	return -1;   /* device not present right now; default stays */
+	return -1;
 }
 
 const char *audio_sel_name(int capture) {
@@ -317,17 +304,18 @@ const char *audio_sel_name(int capture) {
 
 int audio_start(audio_sink_fn sink, void *user) {
 	int err;
-	jb_init_profile();   /* fixed stability-leaning jitter bounds */
 	memset(&A.cap, 0, sizeof(A.cap));
+	memset(play_ref, 0, sizeof(play_ref)); play_ref_n = 0;
 	A.sink = sink; A.user = user; A.cap_n = 0;
 	atomic_store(&A.muted, 0);
 
 	A.enc = opus_encoder_create(SR, CH, OPUS_APPLICATION_VOIP, &err);
 	if (err != OPUS_OK) return -1;
-	opus_encoder_ctl(A.enc, OPUS_SET_BITRATE(32000));   /* fuller voice */
+	opus_encoder_ctl(A.enc, OPUS_SET_BITRATE(32000));
 	opus_encoder_ctl(A.enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
 	opus_encoder_ctl(A.enc, OPUS_SET_INBAND_FEC(1));
-	opus_encoder_ctl(A.enc, OPUS_SET_PACKET_LOSS_PERC(25));
+	opus_encoder_ctl(A.enc, OPUS_SET_PACKET_LOSS_PERC(15));
+
 	opus_encoder_ctl(A.enc, OPUS_SET_DTX(0));
 	if (aproc_init() != 0) return -5;
 	atomic_store(&A.r, 0);
@@ -335,6 +323,9 @@ int audio_start(audio_sink_fn sink, void *user) {
 	memset(A.wcur, 0, sizeof(A.wcur));
 	memset(&J, 0, sizeof(J));
 	for (int i = 0; i < 32; i++) { A.gain[i] = 100; A.gain_init[i] = 1; }
+
+	for (int i = 0; i < 32; i++)
+		atomic_store_explicit(&A.reset_slot[i], 1, memory_order_relaxed);
 
 	if (ensure_ctx() != 0) return -7;
 	ma_device_config cc = ma_device_config_init(ma_device_type_capture);
@@ -360,75 +351,75 @@ int audio_start(audio_sink_fn sink, void *user) {
 
 	if (ma_device_start(&A.cap_dev)  != MA_SUCCESS) return -4;
 	if (ma_device_start(&A.play_dev) != MA_SUCCESS) return -4;
-	A.started = 1;
+	atomic_store_explicit(&A.started, 1, memory_order_release);
 	return 0;
 }
 
-/* incoming screenshare/system audio (wire type 4): decode stereo music and
- * mix into playback. separate decoders from voice; downmix to mono into the
- * existing mono mix ring (the mixer is mono). */
-void audio_share_recv(int slot, const uint8_t *opus, int len) {
-	if (slot < 0 || slot >= 16) return;
-	if (!share_dec[slot]) {
-		int err;
-		share_dec[slot] = opus_decoder_create(SR, 1, &err);
-		if (err != OPUS_OK) { share_dec[slot] = NULL; return; }
-	}
-	int16_t mono[FRAME];
-	int n = opus_decode(share_dec[slot], opus, len, mono, FRAME, 0);
-	if (n <= 0) return;
-	{
-		static int rcvd;
-		if (rcvd == 0)
-			fprintf(stderr, "[milna] share audio: first frame RECEIVED "
-			        "from slot %d (%d samples)\n", slot, n);
-		if ((++rcvd % 500) == 0)
-			fprintf(stderr, "[milna] share audio: received %d frames\n", rcvd);
-	}
-	/* mix into a SEPARATE slot (slot+16) so screenshare audio never shares
-	 * a write cursor with the sender's voice (that collision = static). */
-	mix_add(slot + 16, mono, (size_t)n);
-}
+#define MAXDEC 5760
 
-void audio_recv_packet(int slot, int seq, const uint8_t *opus, int len) {
-	if (slot < 0 || slot >= 16) return;
-	/* pending reset from an undeafen: clear this slot's jitter + decoder
-	 * here on the udp thread so we never reset a decoder mid-use. */
-	if (atomic_exchange_explicit(&A.reset_slot[slot], 0, memory_order_relaxed)) {
-		J.lead[slot] = 0; J.minsl[slot] = 0; J.cnt[slot] = 0;
-		A.wcur[slot] = 0; A.have_seq[slot] = 0;
-		if (A.dec[slot]) opus_decoder_ctl(A.dec[slot], OPUS_RESET_STATE);
+static int recv_decode(OpusDecoder **dp, int mixslot, int *have, int *expect,
+		int seq, const uint8_t *opus, int len, int16_t *pcm, int maxdec) {
+	if (atomic_exchange_explicit(&A.reset_slot[mixslot], 0, memory_order_relaxed)) {
+		J.lead[mixslot] = 0; J.minsl[mixslot] = 0; J.cnt[mixslot] = 0;
+		J.shrink[mixslot] = 0; J.drain[mixslot] = 0;
+		A.wcur[mixslot] = 0; *have = 0;
+		if (*dp) opus_decoder_ctl(*dp, OPUS_RESET_STATE);
 	}
-	if (!A.dec[slot]) {
+	if (!*dp) {
 		int err;
-		A.dec[slot] = opus_decoder_create(SR, CH, &err);
-		if (err != OPUS_OK) { A.dec[slot] = NULL; return; }
+		*dp = opus_decoder_create(SR, 1, &err);
+		if (err != OPUS_OK) { *dp = NULL; return 0; }
 	}
-	enum { MAXDEC = 5760 };           /* 120ms @ 48k, opus maximum */
-	static int16_t pcm[MAXDEC];       /* udp thread only */
-
-	if (A.have_seq[slot] && seq >= 0) {
-		int gap = seq - A.expect_seq[slot];
+	if (*have && seq >= 0) {
+		int gap = seq - *expect;
 		if (gap >= 2 && gap <= 5) {
 			for (int g = 0; g < gap - 1; g++) {
-				int cn = opus_decode(A.dec[slot], NULL, 0, pcm, FRAME, 0);
-				if (cn > 0) mix_add(slot, pcm, (size_t)cn);
+				int cn = opus_decode(*dp, NULL, 0, pcm, FRAME, 0);
+				if (cn > 0) mix_add(mixslot, pcm, (size_t)cn);
 			}
 		}
 		if (gap == 1 || (gap >= 2 && gap <= 5)) {
-			int fn = opus_decode(A.dec[slot], opus, len, pcm, MAXDEC, 1);
-			if (fn > 0) mix_add(slot, pcm, (size_t)fn);
+			int fn = opus_decode(*dp, opus, len, pcm, maxdec, 1);
+			if (fn > 0) mix_add(mixslot, pcm, (size_t)fn);
 		}
 	}
+	int n = opus_decode(*dp, opus, len, pcm, maxdec, 0);
+	if (n <= 0) return 0;
+	*expect = seq + 1;
+	*have = 1;
+	mix_add(mixslot, pcm, (size_t)n);
+	return n;
+}
 
-	int n = opus_decode(A.dec[slot], opus, len, pcm, MAXDEC, 0);
-	if (n <= 0) return;
-	A.expect_seq[slot] = seq + 1;
-	A.have_seq[slot] = 1;
-	mix_add(slot, pcm, (size_t)n);
+void audio_share_recv(int slot, int seq, const uint8_t *opus, int len) {
+	int16_t mono[FRAME];
+	if (slot < 0 || slot >= 16) return;
+	if (!atomic_load_explicit(&A.started, memory_order_acquire)) return;
+	int n = recv_decode(&share_dec[slot], slot + 16, &share_have_seq[slot],
+		&share_expect_seq[slot], seq, opus, len, mono, FRAME);
+	if (n > 0) {
+		static int rcvd;
+		if (!rcvd++)
+			fprintf(stderr, "[milna] share audio: first frame RECEIVED "
+				"from slot %d (%d samples)\n", slot, n);
+	}
+}
+
+void audio_recv_packet(int slot, int seq, const uint8_t *opus, int len) {
+	static int16_t pcm[MAXDEC];
+	if (slot < 0 || slot >= 16) return;
+	if (!atomic_load_explicit(&A.started, memory_order_acquire)) return;
+	recv_decode(&A.dec[slot], slot, &A.have_seq[slot], &A.expect_seq[slot],
+		seq, opus, len, pcm, MAXDEC);
 }
 
 void audio_set_muted(int m) { atomic_store_explicit(&A.muted, m, memory_order_relaxed); }
+
+void audio_reset_slot(int slot) {
+	if (slot < 0 || slot >= 16) return;
+	atomic_store_explicit(&A.reset_slot[slot], 1, memory_order_relaxed);
+	atomic_store_explicit(&A.reset_slot[slot + 16], 1, memory_order_relaxed);
+}
 
 void audio_set_deafened(int d) {
 	int was = atomic_load_explicit(&A.deafened, memory_order_relaxed);
@@ -448,17 +439,15 @@ void audio_set_gain(int slot, int percent) {
 int audio_get_gain(int slot) {
 	if (slot < 0 || slot >= 16) return 100;
 	return A.gain_init[slot] ? atomic_load_explicit(&A.gain[slot],
-	                              memory_order_relaxed) : 100;
+		memory_order_relaxed) : 100;
 }
 
 void audio_stop(void) {
-	if (!A.started) return;
-	A.started = 0;
+	if (!atomic_exchange_explicit(&A.started, 0, memory_order_acq_rel)) return;
 	ma_device_uninit(&A.cap_dev);
 	ma_device_uninit(&A.play_dev);
 	if (A.enc) opus_encoder_destroy(A.enc);
 	A.enc = NULL;
-	for (int i = 0; i < 16; i++)
-		if (A.dec[i]) { opus_decoder_destroy(A.dec[i]); A.dec[i] = NULL; }
+
 	aproc_free();
 }

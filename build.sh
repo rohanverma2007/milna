@@ -1,8 +1,9 @@
 #!/bin/sh
 set -e
 INC="-Ilib -Isrc"
-CORE="src/ui.c src/audio.c src/aproc.c src/net.c src/update.c lib/microui.c"
-CFLAGS="-Os -Wall -ffunction-sections -fdata-sections"
+CORE="src/audio.c src/aproc.c src/net.c src/update.c"
+CFLAGS="-Os -Wall"
+GC="-ffunction-sections -fdata-sections"
 
 SIGNDIR="${SIGNDIR:-$HOME/.signify}"
 SIGNKEYNAME="${SIGNKEYNAME:-rverma-2026}"
@@ -41,6 +42,7 @@ if [ -f "$SIGNPUB" ]; then
 	fi
 fi
 CFLAGS="$CFLAGS $PUBDEF"
+CXXFLAGS="$CFLAGS -std=c++11 -fno-exceptions -fno-rtti -D_THREAD_SAFE -D_REENTRANT"
 
 sign_artifact() {
 	[ -f "$SIGNKEY" ] || return 0
@@ -73,6 +75,9 @@ if [ "$1" = "win" ]; then
 	PFX=${WINPFX:-./deps-win-$WARCH}
 	[ -d "$PFX" ] || PFX=/tmp/w64
 	[ -d "$PFX" ] || { echo "deps missing: run ./win-deps.sh $WARCH"; exit 1; }
+	[ -f "$PFX/lib/libfltk.a" ] || { echo "fltk missing: run ./win-deps.sh $WARCH"; exit 1; }
+	WCXX=${WINCXX:-$(echo "$WCC" | sed 's/clang$/clang++/; s/gcc-posix$/g++-posix/; s/gcc$/g++/')}
+	command -v "$WCXX" >/dev/null 2>&1 || { echo "no c++ compiler for $TRIPLE ($WCXX)"; exit 1; }
 
 	ICON_OBJ=""
 	if [ -f assets/milna.png ]; then
@@ -107,13 +112,18 @@ if [ "$1" = "win" ]; then
 		echo "icon: no assets/milna.png — exe has default icon"
 	fi
 
+	UIOBJ=/tmp/milna_ui_win.o
+	$WCXX $CXXFLAGS $INC -I"$PFX/include" -D_WIN32_WINNT=0x0A00 \
+		-c src/ui.cpp -o "$UIOBJ"
 	$WCC $CFLAGS $INC -I"$PFX/include" -D_WIN32_WINNT=0x0A00 \
-		src/plat_win.c src/vid_win.c src/cap_win.c src/cam_win.c $CORE \
+		src/vid_win.c src/cap_win.c src/cam_win.c $CORE "$UIOBJ" \
 		$ICON_OBJ \
 		-o milna.exe \
+		"$PFX/lib/libfltk.a" \
 		"$PFX/lib/libopus.a" "$PFX/lib/libspeexdsp.a" "$PFX/lib/libsodium.a" \
 		-lws2_32 -lmfplat -lmfreadwrite -lmf -lmfuuid -lwmcodecdspuuid -lstrmiids -lole32 -loleaut32 \
 		-lgdi32 -luser32 -lwinmm -lavrt \
+		-lcomctl32 -lgdiplus -luuid -lwinspool -lstdc++ \
 		-static -mwindows -Wl,--gc-sections
 	$TRIPLE-strip milna.exe 2>/dev/null || true
 	echo "built ./milna.exe ($(du -h milna.exe | cut -f1))"
@@ -128,15 +138,23 @@ Darwin)
 	OPUS=$(brew --prefix opus 2>/dev/null || echo /opt/homebrew/opt/opus)
 	SPX=$(brew --prefix speexdsp 2>/dev/null || echo /opt/homebrew/opt/speexdsp)
 	SODIUM=$(brew --prefix libsodium 2>/dev/null || echo /opt/homebrew/opt/libsodium)
-	$CC $CFLAGS $INC -I"$OPUS/include" -I"$SPX/include" -I"$SODIUM/include" \
-		src/plat_mac.m src/vid_mac.m src/cap_mac.m src/cam_mac.m $CORE -o $OUT \
+	FLTK=$(brew --prefix fltk 2>/dev/null || echo /opt/homebrew/opt/fltk)
+	[ -f "$FLTK/lib/libfltk.a" ] || { echo "fltk missing: brew install fltk"; exit 1; }
+	CXX=${CXX:-c++}
+	UIOBJ=/tmp/milna_ui.o
+	$CXX $CXXFLAGS $INC -I"$FLTK/include" -c src/ui.cpp -o "$UIOBJ"
+	$CC $CFLAGS $GC $INC -I"$OPUS/include" -I"$SPX/include" -I"$SODIUM/include" \
+		src/vid_mac.m src/cap_mac.m src/cam_mac.m $CORE "$UIOBJ" -o $OUT \
+		"$FLTK/lib/libfltk.a" \
 		"$OPUS/lib/libopus.a" \
 		"$SPX/lib/libspeexdsp.a" \
 		"$SODIUM/lib/libsodium.a" \
+		-lc++ \
 		-framework Cocoa -framework CoreGraphics \
 		-framework CoreAudio -framework AudioToolbox -framework AudioUnit \
 		-framework VideoToolbox -framework CoreMedia -framework CoreVideo \
 		-framework ScreenCaptureKit -framework AVFoundation \
+		-weak_framework UniformTypeIdentifiers \
 		-Wl,-dead_strip
 	strip "$OUT" 2>/dev/null || true
 	echo "built ./$OUT ($(du -h $OUT | cut -f1))"
@@ -204,10 +222,15 @@ PLIST
 	exit 0
 	;;
 Linux)
-	$CC $CFLAGS $INC $(pkg-config --cflags opus speexdsp vpx libsodium) \
-		src/plat_x11.c src/vid.c src/cap_stub.c src/cam_stub.c $CORE -o $OUT \
+	command -v fltk-config >/dev/null 2>&1 || { echo "fltk missing (need fltk-config)"; exit 1; }
+	CXX=${CXX:-g++}
+	UIOBJ=/tmp/milna_ui.o
+	$CXX $CXXFLAGS $INC $(fltk-config --cxxflags) -c src/ui.cpp -o "$UIOBJ"
+	$CC $CFLAGS $GC $INC $(pkg-config --cflags opus speexdsp vpx libsodium) \
+		src/vid.c src/cap_stub.c src/cam_stub.c $CORE "$UIOBJ" -o $OUT \
 		$(pkg-config --libs opus speexdsp vpx libsodium) \
-		-lX11 -lm -lpthread -ldl -Wl,--gc-sections
+		$(fltk-config --ldstaticflags) -lstdc++ \
+		-lm -lpthread -ldl -Wl,--gc-sections
 	;;
 *)
 	echo "unknown platform"; exit 1

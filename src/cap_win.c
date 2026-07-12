@@ -20,11 +20,11 @@
 
 static struct {
 	HANDLE th;
-	HANDLE ath;            /* WASAPI loopback audio thread */
+	HANDLE ath;
 	volatile int run, active;
 } C;
 
-#define CAP_AFRAME 480   /* must equal audio FRAME (10ms @ 48k) */
+#define CAP_AFRAME 480
 
 static DWORD WINAPI cap_audio_main(LPVOID arg) {
 	(void)arg;
@@ -36,35 +36,35 @@ static DWORD WINAPI cap_audio_main(LPVOID arg) {
 	WAVEFORMATEX *wf = NULL;
 
 	const CLSID CLSID_MMDeviceEnumerator_ =
-	    {0xbcde0395,0xe52f,0x467c,{0x8e,0x3d,0xc4,0x57,0x92,0x91,0x69,0x2e}};
+		{0xbcde0395,0xe52f,0x467c,{0x8e,0x3d,0xc4,0x57,0x92,0x91,0x69,0x2e}};
 	const IID IID_IMMDeviceEnumerator_ =
-	    {0xa95664d2,0x9614,0x4f35,{0xa7,0x46,0xde,0x8d,0xb6,0x36,0x17,0xe6}};
+		{0xa95664d2,0x9614,0x4f35,{0xa7,0x46,0xde,0x8d,0xb6,0x36,0x17,0xe6}};
 	const IID IID_IAudioClient_ =
-	    {0x1cb9ad4c,0xdbfa,0x4c32,{0xb1,0x78,0xc2,0xf5,0x68,0xa7,0x03,0xb2}};
+		{0x1cb9ad4c,0xdbfa,0x4c32,{0xb1,0x78,0xc2,0xf5,0x68,0xa7,0x03,0xb2}};
 	const IID IID_IAudioCaptureClient_ =
-	    {0xc8adbd64,0xe71e,0x48a0,{0xa4,0xde,0x18,0x5c,0x39,0x5c,0xd3,0x17}};
+		{0xc8adbd64,0xe71e,0x48a0,{0xa4,0xde,0x18,0x5c,0x39,0x5c,0xd3,0x17}};
 
 	if (CoCreateInstance(&CLSID_MMDeviceEnumerator_, NULL, CLSCTX_ALL,
-	        &IID_IMMDeviceEnumerator_, (void **)&en) != S_OK) goto done;
-	/* eRender + eConsole = the default speakers; loopback captures its mix */
+		&IID_IMMDeviceEnumerator_, (void **)&en) != S_OK) goto done;
+
 	if (en->lpVtbl->GetDefaultAudioEndpoint(en, eRender, eConsole, &dev) != S_OK)
 		goto done;
 	if (dev->lpVtbl->Activate(dev, &IID_IAudioClient_, CLSCTX_ALL, NULL,
-	        (void **)&ac) != S_OK) goto done;
+		(void **)&ac) != S_OK) goto done;
 	if (ac->lpVtbl->GetMixFormat(ac, &wf) != S_OK) goto done;
-	/* loopback mode: AUDCLNT_STREAMFLAGS_LOOPBACK */
+
 	if (ac->lpVtbl->Initialize(ac, AUDCLNT_SHAREMODE_SHARED,
-	        0x00020000 /* LOOPBACK */, 10000000, 0, wf, NULL) != S_OK) goto done;
+		0x00020000  , 10000000, 0, wf, NULL) != S_OK) goto done;
 	if (ac->lpVtbl->GetService(ac, &IID_IAudioCaptureClient_,
-	        (void **)&cc) != S_OK) goto done;
+		(void **)&cc) != S_OK) goto done;
 	if (ac->lpVtbl->Start(ac) != S_OK) goto done;
 
 	int srcrate = wf->nSamplesPerSec;
 	int srcch   = wf->nChannels;
-	int isfloat = (wf->wFormatTag == 3 /* IEEE_FLOAT */) ||
-	    (wf->wFormatTag == 0xFFFE /* EXTENSIBLE */ && wf->wBitsPerSample == 32);
+	int isfloat = (wf->wFormatTag == 3  ) ||
+		(wf->wFormatTag == 0xFFFE   && wf->wBitsPerSample == 32);
 	CLOG("loopback: %d Hz, %d ch, %s", srcrate, srcch,
-	     isfloat ? "float" : "int16");
+		isfloat ? "float" : "int16");
 
 	static int16_t acc[CAP_AFRAME];
 	int accn = 0;
@@ -79,9 +79,8 @@ static DWORD WINAPI cap_audio_main(LPVOID arg) {
 		if (cc->lpVtbl->GetBuffer(cc, &data, &frames, &flags, NULL, NULL) != S_OK)
 			break;
 		for (UINT32 i = 0; i < frames; i++) {
-			/* downmix this source frame to one mono int16 sample */
 			int32_t m = 0;
-			if (flags & 2 /* SILENT */) {
+			if (flags & 2  ) {
 				m = 0;
 			} else if (isfloat) {
 				const float *fp = (const float *)data + (size_t)i * srcch;
@@ -93,7 +92,7 @@ static DWORD WINAPI cap_audio_main(LPVOID arg) {
 				int32_t s = 0; for (int c = 0; c < srcch; c++) s += sp[c];
 				m = s / srcch;
 			}
-			/* resample srcrate->48k by simple linear interpolation */
+
 			int16_t cur = (int16_t)m;
 			phase += 1.0;
 			while (phase >= step) {
@@ -134,7 +133,7 @@ static DWORD WINAPI cap_main(LPVOID arg) {
 	BITMAPINFO bi = {0};
 	bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
 	bi.bmiHeader.biWidth = sw;
-	bi.bmiHeader.biHeight = -sh;            /* top-down */
+	bi.bmiHeader.biHeight = -sh;
 	bi.bmiHeader.biPlanes = 1;
 	bi.bmiHeader.biBitCount = 32;
 	bi.bmiHeader.biCompression = BI_RGB;
@@ -145,8 +144,8 @@ static DWORD WINAPI cap_main(LPVOID arg) {
 	uint8_t *frame = malloc((size_t)dw * dh * 4);
 	uint8_t *frame_lo = malloc((size_t)(dw / 2) * (dh / 2) * 4);
 	uint8_t *enc = malloc(2 * 1024 * 1024);
-	vid_enc *hi = vid_enc_new(dw, dh, CAP_FPS, milna_vbitrate(CAP_KBPS));
-	vid_enc *lo = vid_enc_new(dw / 2, dh / 2, CAP_FPS, milna_vbitrate(CAP_KBPS_LO));
+	vid_enc *hi = vid_enc_new(dw, dh, CAP_FPS, CAP_KBPS);
+	vid_enc *lo = vid_enc_new(dw / 2, dh / 2, CAP_FPS, CAP_KBPS_LO);
 	if (!frame || !frame_lo || !enc || !hi || !lo || !shot) {
 		CLOG("capture init failed");
 		goto out;
@@ -161,9 +160,8 @@ static DWORD WINAPI cap_main(LPVOID arg) {
 		CURSORINFO ci = { sizeof(ci) };
 		if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING))
 			DrawIconEx(mdc, ci.ptScreenPos.x, ci.ptScreenPos.y,
-			           ci.hCursor, 0, 0, 0, NULL, DI_NORMAL);
+				ci.hCursor, 0, 0, 0, NULL, DI_NORMAL);
 
-		/* nearest-neighbour scale screen -> frame */
 		const uint32_t *sp = shot;
 		for (int y = 0; y < dh; y++) {
 			const uint32_t *srow = sp + (size_t)(y * sh / dh) * sw;
@@ -172,7 +170,7 @@ static DWORD WINAPI cap_main(LPVOID arg) {
 				drow[x] = srow[x * sw / dw];
 		}
 
-		ui_local_video(frame, dw, dh, 1);   /* sharer sees own share */
+		ui_local_video(frame, dw, dh, 1);
 
 		int key = 0;
 		int force = first || net_keyframe_wanted();
@@ -180,18 +178,7 @@ static DWORD WINAPI cap_main(LPVOID arg) {
 		int n = vid_enc_frame(hi, frame, force, enc, 2 * 1024 * 1024, &key);
 		if (n > 0) net_send_video(enc, n, key, 1, 1);
 
-		for (int y = 0; y < dh / 2; y++) {       /* 2x2 box downsample */
-			const uint8_t *r0 = frame + (size_t)(y * 2) * dw * 4;
-			const uint8_t *r1 = r0 + (size_t)dw * 4;
-			uint8_t *d = frame_lo + (size_t)y * (dw / 2) * 4;
-			for (int x = 0; x < dw / 2; x++) {
-				const uint8_t *a = r0 + x * 8, *b = a + 4;
-				const uint8_t *c2 = r1 + x * 8, *e2 = c2 + 4;
-				for (int k = 0; k < 4; k++)
-					d[x * 4 + k] =
-					    (uint8_t)((a[k] + b[k] + c2[k] + e2[k]) >> 2);
-			}
-		}
+		bgra_half(frame, dw, dh, frame_lo);
 		n = vid_enc_frame(lo, frame_lo, force, enc, 2 * 1024 * 1024, &key);
 		if (n > 0) net_send_video(enc, n, key, 1, 0);
 

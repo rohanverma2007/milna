@@ -24,33 +24,11 @@ static struct {
 	volatile int run, active;
 } C;
 
-/* NV12 (camera native) -> BGRA. cameras commonly deliver NV12 or YUY2;
- * we request NV12 from the reader so this one path covers it. */
-static void nv12_to_bgra(const uint8_t *Y, const uint8_t *UV,
-                         int w, int h, int stride, uint8_t *dst) {
-	for (int y = 0; y < h; y++) {
-		const uint8_t *yr = Y + (size_t)y * stride;
-		const uint8_t *uv = UV + (size_t)(y / 2) * stride;
-		uint8_t *d = dst + (size_t)y * w * 4;
-		for (int x = 0; x < w; x++) {
-			int c = yr[x] - 16;
-			int u = uv[(x & ~1)] - 128, v = uv[(x & ~1) + 1] - 128;
-			int r = (298 * c + 409 * v + 128) >> 8;
-			int g = (298 * c - 100 * u - 208 * v + 128) >> 8;
-			int b = (298 * c + 516 * u + 128) >> 8;
-			d[x*4]   = (uint8_t)(b<0?0:b>255?255:b);
-			d[x*4+1] = (uint8_t)(g<0?0:g>255?255:g);
-			d[x*4+2] = (uint8_t)(r<0?0:r>255?255:r);
-			d[x*4+3] = 0xff;
-		}
-	}
-}
-
 static IMFSourceReader *open_camera(int *w, int *h) {
 	IMFAttributes *cfg = NULL;
 	MFCreateAttributes(&cfg, 1);
 	IMFAttributes_SetGUID(cfg, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-	    &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
+		&MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
 
 	IMFActivate **devs = NULL; UINT32 ndev = 0;
 	if (FAILED(MFEnumDeviceSources(cfg, &devs, &ndev)) || ndev == 0) {
@@ -75,21 +53,20 @@ static IMFSourceReader *open_camera(int *w, int *h) {
 	}
 	IMFMediaSource_Release(src);
 
-	/* request NV12 output (the reader inserts a converter if needed) */
 	IMFMediaType *mt = NULL;
 	MFCreateMediaType(&mt);
 	IMFMediaType_SetGUID(mt, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
 	IMFMediaType_SetGUID(mt, &MF_MT_SUBTYPE, &MFVideoFormat_NV12);
 	HRESULT hr = IMFSourceReader_SetCurrentMediaType(rd,
-	    (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, mt);
+		(DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, mt);
 	IMFMediaType_Release(mt);
 	if (FAILED(hr)) { CLOG("camera NV12 not accepted: 0x%lx", hr);
-	                  IMFSourceReader_Release(rd); return NULL; }
+		IMFSourceReader_Release(rd); return NULL; }
 
 	IMFMediaType *cur = NULL;
 	UINT32 cw = 640, ch = 480;
 	if (SUCCEEDED(IMFSourceReader_GetCurrentMediaType(rd,
-	        (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur))) {
+		(DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur))) {
 		UINT64 sz = 0;
 		IMFMediaType_GetUINT64(cur, &MF_MT_FRAME_SIZE, &sz);
 		cw = (UINT32)(sz >> 32); ch = (UINT32)sz;
@@ -108,8 +85,8 @@ static DWORD WINAPI cam_main(LPVOID arg) {
 	uint8_t *frame = malloc((size_t)w * h * 4);
 	uint8_t *frame_lo = malloc((size_t)(w / 2) * (h / 2) * 4);
 	uint8_t *enc = malloc(1024 * 1024);
-	vid_enc *hi = vid_enc_new(w, h, CAM_FPS, milna_vbitrate(CAM_KBPS));
-	vid_enc *lo = vid_enc_new(w / 2, h / 2, CAM_FPS, milna_vbitrate(CAM_KBPS_LO));
+	vid_enc *hi = vid_enc_new(w, h, CAM_FPS, CAM_KBPS);
+	vid_enc *lo = vid_enc_new(w / 2, h / 2, CAM_FPS, CAM_KBPS_LO);
 	if (!frame || !frame_lo || !enc || !hi || !lo) { CLOG("cam init failed"); goto out; }
 	CLOG("camera up: %dx%d@%d", w, h, CAM_FPS);
 
@@ -118,7 +95,7 @@ static DWORD WINAPI cam_main(LPVOID arg) {
 		DWORD flags = 0; LONGLONG ts = 0; DWORD sidx = 0;
 		IMFSample *s = NULL;
 		HRESULT hr = IMFSourceReader_ReadSample(rd,
-		    (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &sidx, &flags, &ts, &s);
+			(DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &sidx, &flags, &ts, &s);
 		if (FAILED(hr)) break;
 		if (!s) { if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break; continue; }
 
@@ -126,10 +103,10 @@ static DWORD WINAPI cam_main(LPVOID arg) {
 		if (SUCCEEDED(IMFSample_ConvertToContiguousBuffer(s, &buf))) {
 			BYTE *p; DWORD max, len;
 			if (SUCCEEDED(IMFMediaBuffer_Lock(buf, &p, &max, &len))) {
-				nv12_to_bgra(p, p + (size_t)w * h, w, h, w, frame);
+				vid_nv12_to_bgra(p, w, p + (size_t)w * h, w, w, h, frame);
 				IMFMediaBuffer_Unlock(buf);
 
-				ui_local_video(frame, w, h, 0);   /* own tile preview */
+				ui_local_video(frame, w, h, 0);
 
 				int key = 0;
 				int force = first || net_keyframe_wanted();
@@ -137,17 +114,7 @@ static DWORD WINAPI cam_main(LPVOID arg) {
 				int n = vid_enc_frame(hi, frame, force, enc, 1024*1024, &key);
 				if (n > 0) net_send_video(enc, n, key, 0, 1);
 
-				int lw = w / 2, lh = h / 2;
-				for (int y = 0; y < lh; y++) {
-					const uint8_t *r0 = frame + (size_t)(y*2)*w*4;
-					const uint8_t *r1 = r0 + (size_t)w*4;
-					uint8_t *d = frame_lo + (size_t)y*lw*4;
-					for (int x = 0; x < lw; x++) {
-						const uint8_t *a=r0+x*8,*b=a+4,*c2=r1+x*8,*e2=c2+4;
-						for (int k=0;k<4;k++)
-							d[x*4+k]=(uint8_t)((a[k]+b[k]+c2[k]+e2[k])>>2);
-					}
-				}
+				bgra_half(frame, w, h, frame_lo);
 				n = vid_enc_frame(lo, frame_lo, force, enc, 1024*1024, &key);
 				if (n > 0) net_send_video(enc, n, key, 0, 0);
 			}
